@@ -222,7 +222,7 @@ interface GitAnswer {
 	out?: string;
 }
 
-function git(args: string[], cwd: string): GitAnswer {
+function git(args: string[], cwd: string, anyStatus = false): GitAnswer {
 	const left = gitDeadline - Date.now();
 
 	if (left <= 0) return { answered: false };
@@ -236,7 +236,7 @@ function git(args: string[], cwd: string): GitAnswer {
 
 		if (r.error || r.signal) return { answered: false };
 
-		return { answered: true, out: r.status === 0 ? r.stdout : undefined };
+		return { answered: true, out: r.status === 0 || anyStatus ? r.stdout : undefined };
 	} catch {
 		return { answered: false };
 	}
@@ -936,6 +936,100 @@ export function unguardedCd(command: string, cwd: string): [string, string, stri
 	return undefined;
 }
 
+// A last pipeline stage that passes text through and exits 0 whatever the first stage did.
+const FILTER_STAGE = /^(?:\w+=\S*\s+)*(?:grep|egrep|fgrep|rg|head|tail|tee|cat|sort|uniq|wc|cut|sed|awk|column|less|more|jq|tr)\b/;
+
+// grep -q is a check on the text, so its exit status is the gate the author meant.
+const QUIET_GREP = /^(?:\w+=\S*\s+)*(?:grep|egrep|fgrep|rg)\b.*\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/;
+
+const READ_STAGE =
+	/^(?:echo|printf|cat|ls|pwd|date|true|head|tail|grep|rg|wc|find|jq|git(?:\s+--no-pager)?\s+(?:log|status|diff|show|rev-parse|branch|ls-files|remote|config|describe|shortlog|reflog))\b/;
+
+const GATED_WRITE = /^(?:\w+=\S*\s+)*(?:git(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*\s+(?:commit|push|merge)\b|gh\s+pr\s+merge\b)/;
+
+/**
+ * A pipeline whose last stage only filters text (`test | grep fail`, `build 2>&1 | tail`), joined by &&
+ * to a commit, push or merge: the pipeline exits with the filter's status, so the write runs even when
+ * the first stage failed. Returns the first stage, the filter, and the write; pipefail clears it.
+ */
+export function maskedGate(command: string): [string, string, string] | undefined {
+	const steps = shellSteps(command);
+
+	if (steps.some(s => /^set\b.*\bpipefail\b/.test(s.text))) return undefined;
+
+	for (let i = 0; i < steps.length; ) {
+		let j = i;
+
+		while (steps[j].next === "|" && j + 1 < steps.length) j++;
+		const last = steps[j].text;
+
+		if (j > i && steps[j].next === "&&" && !READ_STAGE.test(steps[i].text) && FILTER_STAGE.test(last) && !QUIET_GREP.test(last)) {
+			for (let k = j + 1; k < steps.length; k++) {
+				if (GATED_WRITE.test(steps[k].text)) return [steps[i].text, last, steps[k].text];
+
+				if (steps[k].next !== "&&") break;
+			}
+		}
+
+		i = j + 1;
+	}
+
+	return undefined;
+}
+
+const MARKER_STEP = /^(?:\w+=\S*\s+)*git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)\s+(add|commit|rebase|merge|cherry-pick|am|revert)\b(.*)$/;
+const COMMIT_ALL = /(?:^|\s)-(?:-all|[a-zA-Z]*a[a-zA-Z]*)(?=\s|$)/;
+
+/**
+ * Files whose leftover conflict markers this command would commit: markers already staged, or markers in
+ * the work tree when the command runs git add (or commit -a) before the commit or --continue.
+ */
+export function markerFiles(command: string, cwd: string): string[] {
+	let dir = cwd;
+	let added = false;
+
+	for (const { text } of shellSteps(command)) {
+		const cd = /^cd(?:\s+(\S+))?$/.exec(text);
+
+		if (cd?.[1] && /^-|''|[$`]/.test(cd[1])) return [];
+
+		if (cd) {
+			dir = toAbs(cd[1] ?? homedir(), dir);
+			continue;
+		}
+
+		const m = MARKER_STEP.exec(text);
+
+		if (!m) continue;
+
+		if (/''|[$`]/.test(m[1])) return [];
+		const at = [...m[1].matchAll(/-C\s+(\S+)/g)].reduce((d, t) => toAbs(t[1], d), dir);
+
+		if (m[2] === "add") {
+			added = true;
+			continue;
+		}
+
+		if (m[2] !== "commit" && !/(?:^|\s)--continue(?=\s|$)/.test(m[3])) continue;
+		const checks = [["diff", "--cached", "--check"]];
+
+		if (added || (m[2] === "commit" && COMMIT_ALL.test(m[3]))) checks.push(["diff", "--check"]);
+		const files = new Set<string>();
+
+		for (const args of checks) {
+			for (const line of git(args, at, true).out?.split("\n") ?? []) {
+				const hit = /^(.+?):\d+: leftover conflict marker$/.exec(line);
+
+				if (hit) files.add(hit[1]);
+			}
+		}
+
+		if (files.size > 0) return [...files];
+	}
+
+	return [];
+}
+
 /** The git stash steps of `command`, in order; quoted text is data, and a quoted cd or -C target ends the walk. */
 export function stashSteps(command: string, cwd: string): StashStep[] {
 	const steps: StashStep[] = [];
@@ -1158,6 +1252,28 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			return {
 				block: true,
 				reason: `[path-guard] '${chain[0]}' does not exist yet, and the cd into it is not joined to '${chain[1]}' with &&. If that cd fails, the git command runs in '${chain[2]}' instead. Join the steps with && (or start with set -e), or repeat this command if you mean it.`,
+			};
+		}
+
+		const masked = refusedChains.has(command) ? undefined : maskedGate(command);
+
+		if (masked) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] '${masked[2]}' runs only if the pipeline before it exits 0, but that pipeline exits with '${masked[1]}', which succeeds even when '${masked[0]}' fails. Start with set -o pipefail, check the first command's status before the write, or repeat this command if you mean it.`,
+			};
+		}
+
+		const markers = refusedChains.has(command) ? [] : markerFiles(command, bashCwd);
+
+		if (markers.length > 0) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] this command would commit leftover conflict markers (<<<<<<<, =======, >>>>>>>) in: ${markers.slice(0, MAX_SUGGESTIONS).join(", ")}. Resolve them first (git diff --check lists each line), or repeat this command if you mean it.`,
 			};
 		}
 
