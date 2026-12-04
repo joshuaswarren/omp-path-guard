@@ -693,7 +693,7 @@ export function missingCommitHints(command: string, text: string, cwd: string): 
 	// Only git's missing-object phrasings, so another step's "error: checksum f47ac10 mismatch" is not read as one.
 	const errors = text
 		.split("\n")
-		.filter(l => /bad object|not a valid (?:object|commit) name|unknown revision|ambiguous argument|bad revision|no such commit/i.test(l));
+		.filter(l => /bad object|not a valid (?:object|commit) name|invalid object name|unknown revision|ambiguous argument|bad revision|no such commit/i.test(l));
 
 	// A digit and a letter tell a SHA from a number (1764250000) or a word (defaced); a dash or slash marks a UUID or path part.
 	const shas = [...new Set(errors.flatMap(l => l.match(/(?<![\w/-])[0-9a-f]{7,40}(?![\w/-])/g) ?? []))]
@@ -1229,7 +1229,8 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 
 			if (parsed.success) typos.push(...herdrHints(parsed.data.command ?? "", text));
 
-			if (parsed.success) typos.push(...missingCommitHints(parsed.data.command ?? "", text, parsed.data.cwd ? toAbs(parsed.data.cwd, cwd) : cwd));
+			// A command that succeeded may print git's error text as data (git show HEAD:errors.txt).
+			if (parsed.success && event.isError) typos.push(...missingCommitHints(parsed.data.command ?? "", text, parsed.data.cwd ? toAbs(parsed.data.cwd, cwd) : cwd));
 
 			const steps = parsed.success ? stashSteps(parsed.data.command ?? "", parsed.data.cwd ? toAbs(parsed.data.cwd, cwd) : cwd) : [];
 			const outcomes = text.match(/No local changes to save|Saved working directory/g) ?? [];

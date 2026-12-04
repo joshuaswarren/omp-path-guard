@@ -553,6 +553,10 @@ describe("bash: a commit the clone does not hold", () => {
 		const missing = result("bash", { command: "git merge-base --is-ancestor ddd95a7 HEAD", cwd: code }, "fatal: Not a valid object name ddd95a7", true);
 		expect(lastText(missing)).toContain("'ddd95a7' names no object in the clone");
 		expect(lastText(missing)).toContain("git fetch origin ddd95a7");
+		const shown = result("bash", { command: "git show ddd95a7", cwd: code }, "fatal: invalid object name 'ddd95a7'.", true);
+		expect(lastText(shown)).toContain("'ddd95a7' names no object in the clone");
+		// A command that succeeded and printed git's error text as data gets no hint.
+		expect(lastText(result("bash", { command: "git show HEAD:errors.txt", cwd: code }, "fatal: bad object ddd95a7", false))).not.toContain("names no object");
 
 		for (const [command, text, cwd] of [
 			[`git show ${head}:nope`, `fatal: path 'nope' does not exist in '${head}'`, code],
