@@ -545,6 +545,98 @@ describe("bash: git write after a cd that may fail", () => {
 	});
 });
 
+describe("bash: git write gated by a pipeline whose filter hides the failure", () => {
+	test("test | grep && commit && push, and build | tail && commit, are refused once", () => {
+		const { call } = load();
+		const command = 'bun test 2>&1 | grep -E "fail|pass" && git commit -qm x && git push';
+		const held = call("bash", { command, cwd: code });
+		expect(held && "reason" in held ? held.reason : "").toContain("pipefail");
+		expect(call("bash", { command, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "make 2>&1 | tail -5 && git add -A && git commit -m x", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "npm test | tee log.txt && gh pr merge 5 --squash", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -1 && make | tail -1 && git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -2 && sudo git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -4; set -o pipefail; x | tail && env A=1 git push", cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "set -o pipefail; set +o pipefail; bun test | tail -6 && git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: 'bun test | grep -v "snapshot" && git push', cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | jq . && git push", cwd: code })).toMatchObject({ block: true });
+	});
+
+	test("pipefail, grep -q checks, read-only first stages, ; separators and no write run unchanged", () => {
+		const { call } = load();
+
+		for (const command of [
+			"set -o pipefail; bun test | tail -3 && git commit -m x",
+			"set -euo pipefail\nbun test | tail -3 && git push",
+			'bun test 2>&1 | grep -q "0 fail" && git push',
+			'bun test 2>&1 | grep "0 failures" && git push',
+			"git -C sub log --oneline | head -3 && git push",
+			"env CI=1 git log | head -2 && git push",
+			"git rev-list HEAD | wc -l && git push",
+			'grep -E "warn|err" build.log; bun test | grep -c "0 failures" && git push',
+			"bun test | jq -e .ok && git push",
+			"bun test | tail -7 && git merge-tree a b",
+			"git log --oneline | head -3 && git push",
+			"echo done | tee -a log && git commit -m x",
+			"bun test | tail -3; git status",
+			"bun test | tail -3 && echo ok",
+			"bun test && git commit -m x",
+			'echo "bun test | tail && git push"',
+		]) {
+			expect(call("bash", { command, cwd: code })).toBeUndefined();
+		}
+	});
+});
+
+describe("bash: commit of leftover conflict markers", () => {
+	let conflicted: string;
+
+	beforeAll(() => {
+		conflicted = join(base, "conflicted");
+		repo(conflicted, ["f.txt", "clean.txt"]);
+		const git = (...a: string[]) => execFileSync("git", ["-C", conflicted, ...a], { stdio: "pipe" });
+		git("checkout", "-qb", "side");
+		put(join(conflicted, "f.txt"), "side\n");
+		git("commit", "-qam", "side");
+		git("checkout", "-q", "main");
+		put(join(conflicted, "f.txt"), "main\n");
+		git("commit", "-qam", "main");
+
+		try {
+			git("merge", "-q", "side");
+		} catch {
+			// the conflict is the fixture
+		}
+	});
+
+	test("git add -A && git commit with markers in the work tree is refused once and names the file", () => {
+		const { call } = load();
+		const command = "git add -A && git commit -qm merge && git push";
+		const held = call("bash", { command, cwd: conflicted });
+		expect(held && "reason" in held ? held.reason : "").toContain("f.txt");
+		expect(call("bash", { command, cwd: conflicted })).toBeUndefined();
+		expect(call("bash", { command: `cd ${conflicted} && git add f.txt && git rebase --continue`, cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: `git -C ${conflicted} commit -am x`, cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "git add f.txt && git commit -m y", cwd: conflicted })).toMatchObject({ block: true });
+	});
+
+	test("a commit that stages nothing new, a clean repository, and quoted text run unchanged", () => {
+		const { call } = load();
+
+		for (const [command, cwd] of [
+			["git commit -m x", conflicted],
+			["git add -A && git commit -m x", code],
+			['echo "git add -A && git commit"', conflicted],
+			["git add -A && git status", conflicted],
+			["git add clean.txt && git commit -m x", conflicted],
+			["git add -A && git commit --dry-run", conflicted],
+			[`git add -A && cd ${code} && git commit -m x`, conflicted],
+		]) {
+			expect(call("bash", { command, cwd })).toBeUndefined();
+		}
+	});
+});
+
 describe("bash: hand-completed SHA", () => {
 	// The real SHA's first 10 characters, then 30 that differ from it.
 	const invent = (real: string) => real.slice(0, 10) + (real[10] === "0" ? "1" : "0").repeat(30);
