@@ -936,38 +936,56 @@ export function unguardedCd(command: string, cwd: string): [string, string, stri
 	return undefined;
 }
 
+// Wrappers and assignments that may precede a command: `env X=1 git push`, `sudo git commit`.
+const PREFIX = String.raw`^(?:(?:env|sudo|command|nice|nohup|time)\s+(?:-\S+\s+)*|\w+=\S*\s+)*`;
+const GIT_OPTS = String.raw`git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)`;
+
 // A last pipeline stage that passes text through and exits 0 whatever the first stage did.
-const FILTER_STAGE = /^(?:\w+=\S*\s+)*(?:grep|egrep|fgrep|rg|head|tail|tee|cat|sort|uniq|wc|cut|sed|awk|column|less|more|jq|tr)\b/;
+const FILTER_STAGE = new RegExp(`${PREFIX}(?:head|tail|tee|cat|sort|uniq|wc|cut|sed|column|less|more|tr)\\b`);
 
-// grep -q is a check on the text, so its exit status is the gate the author meant.
-const QUIET_GREP = /^(?:\w+=\S*\s+)*(?:grep|egrep|fgrep|rg)\b.*\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/;
+// grep is a check unless it shows several kinds of line: `grep -E "fail|pass"` matches the failure too.
+const GREP_STAGE = new RegExp(`${PREFIX}(?:grep|egrep|rg)\\b`);
+const QUIET_GREP = /\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/;
+const DISPLAY_GREP = /\|\s*(?:grep|egrep|rg)\b[^\n;&|]*?(["'])(?:(?!\1)[^\n])*\|(?:(?!\1)[^\n])*\1/;
 
-const READ_STAGE =
-	/^(?:echo|printf|cat|ls|pwd|date|true|head|tail|grep|rg|wc|find|jq|git(?:\s+--no-pager)?\s+(?:log|status|diff|show|rev-parse|branch|ls-files|remote|config|describe|shortlog|reflog))\b/;
+const READ_STAGE = new RegExp(
+	`^(?:echo|printf|cat|ls|pwd|date|true|head|tail|grep|rg|wc|find|jq|${GIT_OPTS}\\s+(?:log|status|diff|show|rev-parse|branch|ls-files|remote|config|describe|shortlog|reflog))\\b`,
+);
 
-const GATED_WRITE = /^(?:\w+=\S*\s+)*(?:git(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*\s+(?:commit|push|merge)\b|gh\s+pr\s+merge\b)/;
+const GATED_WRITE = new RegExp(`${PREFIX}(?:${GIT_OPTS}\\s+(?:commit|push|merge)\\b|gh\\s+pr\\s+merge\\b)`);
+
+/** Whether a pipeline's last stage hides the first stage's failure. */
+function masks(last: string, command: string): boolean {
+	if (FILTER_STAGE.test(last)) return true;
+
+	return GREP_STAGE.test(last) && !QUIET_GREP.test(last) && DISPLAY_GREP.test(command);
+}
 
 /**
- * A pipeline whose last stage only filters text (`test | grep fail`, `build 2>&1 | tail`), joined by &&
- * to a commit, push or merge: the pipeline exits with the filter's status, so the write runs even when
- * the first stage failed. Returns the first stage, the filter, and the write; pipefail clears it.
+ * A pipeline whose last stage only filters text (`test | grep -E "fail|pass"`, `build 2>&1 | tail`),
+ * joined by && to a commit, push or merge: the pipeline exits with the filter's status, so the write
+ * runs even when the first stage failed. Returns the first stage, the filter, and the write. A
+ * `set -o pipefail` before the pipeline clears it.
  */
 export function maskedGate(command: string): [string, string, string] | undefined {
 	const steps = shellSteps(command);
-
-	if (steps.some(s => /^set\b.*\bpipefail\b/.test(s.text))) return undefined;
+	let pipefail = false;
 
 	for (let i = 0; i < steps.length; ) {
+		const set = /^set\s+(?:([-+])[a-z]*o\s+pipefail|.*\s([-+])o\s+pipefail)\b/.exec(steps[i].text);
+
+		if (set) pipefail = (set[1] ?? set[2]) === "-";
 		let j = i;
 
 		while (steps[j].next === "|" && j + 1 < steps.length) j++;
 		const last = steps[j].text;
 
-		if (j > i && steps[j].next === "&&" && !READ_STAGE.test(steps[i].text) && FILTER_STAGE.test(last) && !QUIET_GREP.test(last)) {
+		if (!pipefail && j > i && steps[j].next === "&&" && !READ_STAGE.test(steps[i].text) && masks(last, command)) {
 			for (let k = j + 1; k < steps.length; k++) {
 				if (GATED_WRITE.test(steps[k].text)) return [steps[i].text, last, steps[k].text];
 
-				if (steps[k].next !== "&&") break;
+				// A later pipeline joined by && is still gated by this one.
+				if (steps[k].next !== "&&" && steps[k].next !== "|") break;
 			}
 		}
 
@@ -977,20 +995,31 @@ export function maskedGate(command: string): [string, string, string] | undefine
 	return undefined;
 }
 
-const MARKER_STEP = /^(?:\w+=\S*\s+)*git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)\s+(add|commit|rebase|merge|cherry-pick|am|revert)\b(.*)$/;
+const MARKER_STEP = new RegExp(`${PREFIX}${GIT_OPTS}\\s+(add|commit|rebase|merge|cherry-pick|am|revert)\\b(.*)$`);
 const COMMIT_ALL = /(?:^|\s)-(?:-all|[a-zA-Z]*a[a-zA-Z]*)(?=\s|$)/;
+const ADD_ALL = /^(?:-A|--all|-u|--update|\.|:\/|:)$/;
+
+/** What `git add <args>` stages from the work tree: everything, these paths, or nothing checkable (-p). */
+function addScope(args: string[]): "all" | string[] {
+	if (args.some(a => ADD_ALL.test(a))) return "all";
+
+	if (args.some(a => /^(?:-p|--patch|-i|--interactive)$/.test(a))) return [];
+
+	return args.filter(a => !a.startsWith("-"));
+}
 
 /**
  * Files whose leftover conflict markers this command would commit: markers already staged, or markers in
- * the work tree when the command runs git add (or commit -a) before the commit or --continue.
+ * the work tree that the command stages first (git add in the same repository, or commit -a).
  */
 export function markerFiles(command: string, cwd: string): string[] {
 	let dir = cwd;
-	let added = false;
+	const staged = new Map<string, "all" | string[]>();
 
 	for (const { text } of shellSteps(command)) {
 		const cd = /^cd(?:\s+(\S+))?$/.exec(text);
 
+		// Quoted text is masked as '' by shellSteps, so a quoted or variable target cannot be resolved.
 		if (cd?.[1] && /^-|''|[$`]/.test(cd[1])) return [];
 
 		if (cd) {
@@ -1004,20 +1033,25 @@ export function markerFiles(command: string, cwd: string): string[] {
 
 		if (/''|[$`]/.test(m[1])) return [];
 		const at = [...m[1].matchAll(/-C\s+(\S+)/g)].reduce((d, t) => toAbs(t[1], d), dir);
+		const args = m[3].split(/\s+/).filter(Boolean);
 
 		if (m[2] === "add") {
-			added = true;
+			const before = staged.get(at) ?? [];
+			const scope = addScope(args);
+			staged.set(at, before === "all" || scope === "all" ? "all" : [...before, ...scope]);
 			continue;
 		}
 
-		if (m[2] !== "commit" && !/(?:^|\s)--continue(?=\s|$)/.test(m[3])) continue;
+		if (m[2] === "commit" ? args.includes("--dry-run") : !args.includes("--continue")) continue;
+		const scope = m[2] === "commit" && COMMIT_ALL.test(m[3]) ? "all" : staged.get(at);
 		const checks = [["diff", "--cached", "--check"]];
 
-		if (added || (m[2] === "commit" && COMMIT_ALL.test(m[3]))) checks.push(["diff", "--check"]);
+		if (scope === "all") checks.push(["diff", "--check"]);
+		else if (scope?.length) checks.push(["diff", "--check", "--", ...scope]);
 		const files = new Set<string>();
 
-		for (const args of checks) {
-			for (const line of git(args, at, true).out?.split("\n") ?? []) {
+		for (const check of checks) {
+			for (const line of git(check, at, true).out?.split("\n") ?? []) {
 				const hit = /^(.+?):\d+: leftover conflict marker$/.exec(line);
 
 				if (hit) files.add(hit[1]);

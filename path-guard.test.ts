@@ -554,6 +554,10 @@ describe("bash: git write gated by a pipeline whose filter hides the failure", (
 		expect(call("bash", { command, cwd: code })).toBeUndefined();
 		expect(call("bash", { command: "make 2>&1 | tail -5 && git add -A && git commit -m x", cwd: code })).toMatchObject({ block: true });
 		expect(call("bash", { command: "npm test | tee log.txt && gh pr merge 5 --squash", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -1 && make | tail -1 && git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -2 && sudo git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -4; set -o pipefail; x | tail && env A=1 git push", cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "set -o pipefail; set +o pipefail; bun test | tail -6 && git push", cwd: code })).toMatchObject({ block: true });
 	});
 
 	test("pipefail, grep -q checks, read-only first stages, ; separators and no write run unchanged", () => {
@@ -563,6 +567,8 @@ describe("bash: git write gated by a pipeline whose filter hides the failure", (
 			"set -o pipefail; bun test | tail -3 && git commit -m x",
 			"set -euo pipefail\nbun test | tail -3 && git push",
 			'bun test 2>&1 | grep -q "0 fail" && git push',
+			'bun test 2>&1 | grep "0 failures" && git push',
+			"git -C sub log --oneline | head -3 && git push",
 			"git log --oneline | head -3 && git push",
 			"echo done | tee -a log && git commit -m x",
 			"bun test | tail -3; git status",
@@ -604,6 +610,7 @@ describe("bash: commit of leftover conflict markers", () => {
 		expect(call("bash", { command, cwd: conflicted })).toBeUndefined();
 		expect(call("bash", { command: `cd ${conflicted} && git add f.txt && git rebase --continue`, cwd: code })).toMatchObject({ block: true });
 		expect(call("bash", { command: `git -C ${conflicted} commit -am x`, cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "git add f.txt && git commit -m y", cwd: conflicted })).toMatchObject({ block: true });
 	});
 
 	test("a commit that stages nothing new, a clean repository, and quoted text run unchanged", () => {
@@ -614,6 +621,9 @@ describe("bash: commit of leftover conflict markers", () => {
 			["git add -A && git commit -m x", code],
 			['echo "git add -A && git commit"', conflicted],
 			["git add -A && git status", conflicted],
+			["git add clean.txt && git commit -m x", conflicted],
+			["git add -A && git commit --dry-run", conflicted],
+			[`git add -A && cd ${code} && git commit -m x`, conflicted],
 		]) {
 			expect(call("bash", { command, cwd })).toBeUndefined();
 		}
