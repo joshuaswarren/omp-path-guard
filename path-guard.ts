@@ -1286,8 +1286,9 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			}
 
 			if (ownPush) continue;
-			// %s is "WIP on <branch>: ..." or "On <branch>: ..."; a detached HEAD reads "(no branch)".
-			const saved = /: (?:WIP on|On) (.+?): /.exec(old)?.[1];
+			// The subject is "WIP on <branch>: ..." or "On <branch>: ..."; a detached HEAD reads "(no branch)".
+			const subject = git(["stash", "list", "-1", "--format=%s"], top).out?.trim() ?? "";
+			const saved = /^(?:WIP on|On) (.+?): /.exec(subject)?.[1];
 			const branch = git(["symbolic-ref", "--short", "-q", "HEAD"], top).out?.trim() || "(no branch)";
 
 			if (!saved || saved === branch) continue;
