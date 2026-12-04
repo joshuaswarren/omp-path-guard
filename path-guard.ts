@@ -1123,6 +1123,29 @@ export function markerFiles(command: string, cwd: string): string[] {
 	return [];
 }
 
+// The pattern after -f and any options or --: a quoted string whole, or a bare word up to shell punctuation.
+const PROC_MATCH = /\bp(?:grep|kill)\s+(?:-\w+\s+)*-[a-zA-Z]*f[a-zA-Z]*\s+(?:-\w+\s+)*(?:--\s+)?("[^"]*"|'[^']*'|[^\s;&|)]+)/;
+
+/**
+ * The pattern of a `pgrep -f`/`pkill -f` inside a quoted ssh or `bash -c` script: that shell's own command
+ * line holds the pattern, so the match finds itself (a waiter loops forever; a kill takes its own ssh).
+ * A bracketed pattern ('[b]uild') cannot match its own text and passes.
+ */
+export function selfMatchingPattern(command: string): string | undefined {
+	const runs = shellRuns(command);
+
+	for (let i = 1; i < runs.length; i++) {
+		const before = runs[i - 1];
+
+		if (runs[i].code || !before.code || !/(?:\bssh\b[^;&|\n]*|\b(?:ba)?sh\s+-c\s*)$/.test(before.text)) continue;
+		const pattern = PROC_MATCH.exec(runs[i].text)?.[1]?.replace(/^(["'])(.*)\1$/, "$2");
+
+		if (pattern && !pattern.includes("[")) return pattern;
+	}
+
+	return undefined;
+}
+
 const GH_CALL = /(?:^|[\s;&|(`$])gh\s+(?:api|pr|run|issue|repo|search|release|workflow)\b/;
 const POLL_FLOOR_S = 300;
 
@@ -1420,6 +1443,17 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			return {
 				block: true,
 				reason: `[path-guard] this loop calls gh every ${poll} s. Every lane shares one GitHub identity (5,000 REST calls and 5,000 GraphQL points an hour), and loops like this emptied it for the whole fleet. Sleep ${POLL_FLOOR_S} s or more between calls, or repeat this command if it stops after a few rounds.`,
+			};
+		}
+
+		const selfMatch = refusedChains.has(command) ? undefined : selfMatchingPattern(command);
+
+		if (selfMatch) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] pgrep/pkill -f '${selfMatch}' runs inside a quoted ssh or bash -c script, and that shell's own command line contains '${selfMatch}', so it matches itself: a wait loop never ends and a kill takes its own shell. Bracket one character ('[${selfMatch[0]}]${selfMatch.slice(1)}') so the pattern cannot match its own text, or repeat this command if you mean it.`,
 			};
 		}
 
