@@ -497,6 +497,26 @@ describe("bash: pop after a stash that saved nothing", () => {
 		expect(call("bash", { command: "git --no-pager stash && git stash pop", cwd: stashed })).toMatchObject({ block: true });
 	});
 
+	test("a bare pop whose top stash was saved on another branch is refused once; a named pop, the same branch, and a push in the same command run", () => {
+		const shared = join(base, "shared-stash");
+		repo(shared, ["a.txt"]);
+		const git = (...a: string[]) => execFileSync("git", ["-C", shared, ...a], { stdio: "pipe" });
+		git("checkout", "-qb", "lane-b");
+		put(join(shared, "a.txt"), "lane b work\n");
+		git("stash", "push", "-qm", "lane b stash");
+		git("checkout", "-q", "main");
+
+		const { call } = load();
+		const pop = call("bash", { command: "git stash pop 2>/dev/null", cwd: shared });
+		expect(pop && "reason" in pop ? pop.reason : "").toContain("'lane-b'");
+		expect(call("bash", { command: "git stash pop 2>/dev/null", cwd: shared })).toBeUndefined();
+		expect(call("bash", { command: "git stash pop stash@{0}", cwd: shared })).toBeUndefined();
+		put(join(shared, "a.txt"), "main work\n");
+		expect(call("bash", { command: "git stash && git pull --rebase && git stash pop", cwd: shared })).toBeUndefined();
+		git("checkout", "-q", "lane-b");
+		expect(call("bash", { command: "git stash apply", cwd: shared })).toBeUndefined();
+	});
+
 	test("quoted text that names git stash marks nothing", () => {
 		const { call, result } = load();
 		result("bash", { command: 'echo "git stash"', cwd: stashed }, "No local changes to save", false);
