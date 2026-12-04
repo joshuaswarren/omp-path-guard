@@ -497,6 +497,26 @@ describe("bash: pop after a stash that saved nothing", () => {
 		expect(call("bash", { command: "git --no-pager stash && git stash pop", cwd: stashed })).toMatchObject({ block: true });
 	});
 
+	test("a bare pop whose top stash was saved on another branch is refused once; a named pop, the same branch, and a push in the same command run", () => {
+		const shared = join(base, "shared-stash");
+		repo(shared, ["a.txt"]);
+		const git = (...a: string[]) => execFileSync("git", ["-C", shared, ...a], { stdio: "pipe" });
+		git("checkout", "-qb", "lane-b");
+		put(join(shared, "a.txt"), "lane b work\n");
+		git("stash", "push", "-qm", "lane b stash");
+		git("checkout", "-q", "main");
+
+		const { call } = load();
+		const pop = call("bash", { command: "git stash pop 2>/dev/null", cwd: shared });
+		expect(pop && "reason" in pop ? pop.reason : "").toContain("'lane-b'");
+		expect(call("bash", { command: "git stash pop 2>/dev/null", cwd: shared })).toBeUndefined();
+		expect(call("bash", { command: "git stash pop stash@{0}", cwd: shared })).toBeUndefined();
+		put(join(shared, "a.txt"), "main work\n");
+		expect(call("bash", { command: "git stash && git pull --rebase && git stash pop", cwd: shared })).toBeUndefined();
+		git("checkout", "-q", "lane-b");
+		expect(call("bash", { command: "git stash apply", cwd: shared })).toBeUndefined();
+	});
+
 	test("quoted text that names git stash marks nothing", () => {
 		const { call, result } = load();
 		result("bash", { command: 'echo "git stash"', cwd: stashed }, "No local changes to save", false);
@@ -580,6 +600,124 @@ describe("bash: a commit the clone does not hold", () => {
 	});
 });
 
+describe("bash: gh polling loop on the shared identity", () => {
+	test("a while/until loop that calls gh with a sleep under 300 s is refused once", () => {
+		const { call } = load();
+		const command = "while true; do gh pr checks 5 -R o/r; sleep 60; done";
+		const held = call("bash", { command, cwd: code });
+		expect(held && "reason" in held ? held.reason : "").toContain("every 60 s");
+		expect(call("bash", { command, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: 'until [ "$(gh pr view 5 --json state -q .state)" = MERGED ]; do sleep 45; done', cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "while :; do s=$(gh api repos/o/r/pulls/5); sleep 2m; done", cwd: code })).toMatchObject({ block: true });
+	});
+
+	test("slow loops, bounded for loops, loops without gh, and quoted text run unchanged", () => {
+		const { call } = load();
+
+		for (const command of [
+			"while true; do gh pr checks 5; sleep 300; done",
+			"for i in $(seq 1 10); do gh pr view 5; sleep 20; done",
+			"while true; do curl -s localhost; sleep 5; done",
+			'echo "while true; do gh pr checks; sleep 5; done"',
+			"gh pr checks 5 --watch",
+		]) {
+			expect(call("bash", { command, cwd: code })).toBeUndefined();
+		}
+	});
+});
+
+describe("bash: git write gated by a pipeline whose filter hides the failure", () => {
+	test("test | grep && commit && push, and build | tail && commit, are refused once", () => {
+		const { call } = load();
+		const command = 'bun test 2>&1 | grep -E "fail|pass" && git commit -qm x && git push';
+		const held = call("bash", { command, cwd: code });
+		expect(held && "reason" in held ? held.reason : "").toContain("pipefail");
+		expect(call("bash", { command, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "make 2>&1 | tail -5 && git add -A && git commit -m x", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "npm test | tee log.txt && gh pr merge 5 --squash", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -1 && make | tail -1 && git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -2 && sudo git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | tail -4; set -o pipefail; x | tail && env A=1 git push", cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "set -o pipefail; set +o pipefail; bun test | tail -6 && git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: 'bun test | grep -v "snapshot" && git push', cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | jq . && git push", cwd: code })).toMatchObject({ block: true });
+	});
+
+	test("pipefail, grep -q checks, read-only first stages, ; separators and no write run unchanged", () => {
+		const { call } = load();
+
+		for (const command of [
+			"set -o pipefail; bun test | tail -3 && git commit -m x",
+			"set -euo pipefail\nbun test | tail -3 && git push",
+			'bun test 2>&1 | grep -q "0 fail" && git push',
+			'bun test 2>&1 | grep "0 failures" && git push',
+			"git -C sub log --oneline | head -3 && git push",
+			"env CI=1 git log | head -2 && git push",
+			"git rev-list HEAD | wc -l && git push",
+			'grep -E "warn|err" build.log; bun test | grep -c "0 failures" && git push',
+			"bun test | jq -e .ok && git push",
+			"bun test | tail -7 && git merge-tree a b",
+			"git log --oneline | head -3 && git push",
+			"echo done | tee -a log && git commit -m x",
+			"bun test | tail -3; git status",
+			"bun test | tail -3 && echo ok",
+			"bun test && git commit -m x",
+			'echo "bun test | tail && git push"',
+		]) {
+			expect(call("bash", { command, cwd: code })).toBeUndefined();
+		}
+	});
+});
+
+describe("bash: commit of leftover conflict markers", () => {
+	let conflicted: string;
+
+	beforeAll(() => {
+		conflicted = join(base, "conflicted");
+		repo(conflicted, ["f.txt", "clean.txt"]);
+		const git = (...a: string[]) => execFileSync("git", ["-C", conflicted, ...a], { stdio: "pipe" });
+		git("checkout", "-qb", "side");
+		put(join(conflicted, "f.txt"), "side\n");
+		git("commit", "-qam", "side");
+		git("checkout", "-q", "main");
+		put(join(conflicted, "f.txt"), "main\n");
+		git("commit", "-qam", "main");
+
+		try {
+			git("merge", "-q", "side");
+		} catch {
+			// the conflict is the fixture
+		}
+	});
+
+	test("git add -A && git commit with markers in the work tree is refused once and names the file", () => {
+		const { call } = load();
+		const command = "git add -A && git commit -qm merge && git push";
+		const held = call("bash", { command, cwd: conflicted });
+		expect(held && "reason" in held ? held.reason : "").toContain("f.txt");
+		expect(call("bash", { command, cwd: conflicted })).toBeUndefined();
+		expect(call("bash", { command: `cd ${conflicted} && git add f.txt && git rebase --continue`, cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: `git -C ${conflicted} commit -am x`, cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "git add f.txt && git commit -m y", cwd: conflicted })).toMatchObject({ block: true });
+	});
+
+	test("a commit that stages nothing new, a clean repository, and quoted text run unchanged", () => {
+		const { call } = load();
+
+		for (const [command, cwd] of [
+			["git commit -m x", conflicted],
+			["git add -A && git commit -m x", code],
+			['echo "git add -A && git commit"', conflicted],
+			["git add -A && git status", conflicted],
+			["git add clean.txt && git commit -m x", conflicted],
+			["git add -A && git commit --dry-run", conflicted],
+			[`git add -A && cd ${code} && git commit -m x`, conflicted],
+		]) {
+			expect(call("bash", { command, cwd })).toBeUndefined();
+		}
+	});
+});
+
 describe("bash: hand-completed SHA", () => {
 	// The real SHA's first 10 characters, then 30 that differ from it.
 	const invent = (real: string) => real.slice(0, 10) + (real[10] === "0" ? "1" : "0").repeat(30);
@@ -602,6 +740,27 @@ describe("bash: hand-completed SHA", () => {
 		expect(call("bash", { command: `git show ${"f".repeat(40)}` })).toBeUndefined();
 		expect(call("bash", { command: `~/.local/bin/agent-note mistake 'used ${invent(real)}'` })).toBeUndefined();
 		expect(call("bash", { command: `git show ${invent(real)}`, cwd: plain })).toBeUndefined();
+	});
+
+	test("a GitHub command with a full SHA that no output showed and no local commit holds is refused once", () => {
+		const { call, result } = load();
+		const unseen = "0a1b2c3d4e".repeat(4);
+		const status = `gh api repos/joshuaswarren/blend/statuses/${unseen} -f state=success`;
+		const held = call("bash", { command: status, cwd: code });
+		expect(held && "reason" in held ? held.reason : "").toContain(`'${unseen}' appeared in no tool output`);
+		expect(call("bash", { command: status, cwd: code })).toBeUndefined();
+
+		const copied = "9f8e7d6c5b".repeat(4);
+		result("bash", { command: "gh api repos/joshuaswarren/blend/pulls/7 --jq .head.sha", cwd: code }, `${copied}\n`, false);
+		expect(call("bash", { command: `gh pr comment 7 --body "Tested ${copied}"`, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: `git fetch origin ${"1234abcd".repeat(5)}`, cwd: code })).toBeUndefined();
+
+		const other = "5e6f7a8b9c".repeat(4);
+		expect(call("bash", { command: `gh api repos/joshuaswarren/blend/commits/${other}`, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: `curl -LO https://github.com/joshuaswarren/blend/archive/${other}.tar.gz`, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: `gh api search/issues -X GET -f 'q=repo:joshuaswarren/blend ${other} type:pr'`, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: `gh pr comment 7 --body "Tested ${other}"`, cwd: plain })).toBeUndefined();
+		expect(call("bash", { command: `gh pr comment 7 --body "Tested ${other}"`, cwd: code })).toMatchObject({ block: true });
 	});
 });
 

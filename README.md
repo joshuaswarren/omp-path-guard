@@ -66,7 +66,7 @@ Five related dead ends get a hint in the failed result:
   gives the real shape: `.result.agents[]`, with `pane_id`, `name`,
   `agent_status` and `cwd`.
 
-Two calls are refused before they run:
+These calls are refused before they run:
 
 - **hand-completed SHA**: a `bash` command holds a 40-character SHA that is
   not a commit of the repository at its `cwd`, while the first 8 to 12
@@ -80,6 +80,16 @@ Two calls are refused before they run:
   command (`checks`, `view`, `merge`, `list`, `status`). For the next 10
   minutes the same session's `gh pr` commands are refused with their REST
   form, because they use GraphQL and would fail the same way. REST calls run.
+- **masked gate**: a `bash` pipeline whose last stage only filters text
+  (`bun test | grep -E "fail|pass"`, `make 2>&1 | tail -5`) is joined by `&&`
+  to `git commit`, `git push`, `git merge` or `gh pr merge`. The pipeline exits
+  with the filter's status, so the write runs when the test or build failed.
+  It is refused once. `set -o pipefail`, `grep -q` checks, and pipelines that
+  start with a read (`git log`, `head`, `echo`) run unchanged.
+- **conflict markers**: a `bash` command commits (or runs `--continue`) while
+  `git diff --cached --check` reports leftover conflict markers, or while the
+  work tree has them and the command runs `git add` or `commit -a` first. It is
+  refused once and names the files.
 
 Every handler fails open. An internal error never blocks or changes a call.
 

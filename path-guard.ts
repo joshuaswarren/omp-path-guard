@@ -222,7 +222,7 @@ interface GitAnswer {
 	out?: string;
 }
 
-function git(args: string[], cwd: string): GitAnswer {
+function git(args: string[], cwd: string, anyStatus = false): GitAnswer {
 	const left = gitDeadline - Date.now();
 
 	if (left <= 0) return { answered: false };
@@ -236,7 +236,7 @@ function git(args: string[], cwd: string): GitAnswer {
 
 		if (r.error || r.signal) return { answered: false };
 
-		return { answered: true, out: r.status === 0 ? r.stdout : undefined };
+		return { answered: true, out: r.status === 0 || anyStatus ? r.stdout : undefined };
 	} catch {
 		return { answered: false };
 	}
@@ -775,6 +775,39 @@ export function inventedShas(command: string, cwd: string): [string, string][] {
 }
 
 /**
+ * The lines of `command` that write to GitHub: a gh comment, review, merge, create or edit, a gh api call
+ * with fields or a non-GET method, or a curl to GitHub that sends data. A wrong SHA there is accepted or
+ * fails late; a read fails at once and does no harm.
+ */
+export function remoteWrites(command: string): string {
+	const gh = /\bgh\s+(?:(?:pr|issue)\s+(?:comment|review|merge|create|edit|close)|release\s+create)\b/;
+	const api = /\bgh\s+api\b.*\s(?:-[fF]|--field|--raw-field|--input|-X\s*(?!GET\b)[A-Z]|--method[=\s]+(?!GET\b)[A-Z])/;
+	const sends = /\s(?:-d|--data[\w-]*|-T|--upload-file|-X\s*(?!GET\b)[A-Z]|--request[=\s]+(?!GET\b)[A-Z])/;
+
+	// gh api -X GET sends its fields as query parameters: a read.
+	const read = /\s(?:-X\s*GET\b|--method[=\s]+GET\b)/;
+
+	return command
+		.split("\n")
+		.filter(l => gh.test(l) || (api.test(l) && !read.test(l)) || (/\bcurl\b/.test(l) && /github/.test(l) && sends.test(l)))
+		.join("\n");
+}
+
+/** Each 40-hex SHA in `text` that `known` does not accept and that is no commit of the repository at `cwd`. */
+export function unseenShas(text: string, cwd: string, known: (sha: string) => boolean): string[] {
+	const shas = [...new Set(text.match(FULL_SHA) ?? [])].filter(sha => !known(sha));
+
+	// Outside a work tree no SHA can be checked, so none is refused.
+	if (NOTE_COMMAND.test(text) || shas.length === 0 || git(["rev-parse", "--is-inside-work-tree"], cwd).out?.trim() !== "true") return [];
+
+	return shas.filter(sha => {
+		const local = git(["rev-parse", "--verify", "--quiet", `${sha}^{commit}`], cwd);
+
+		return local.answered && local.out === undefined;
+	});
+}
+
+/**
  * Each `<home parent>/<name>` in `text` whose whole component is one or two edits from the user name
  * and does not exist (`/home/jososhuawarren` for `/home/joshuawarren`): no file can live there.
  */
@@ -937,6 +970,186 @@ export function unguardedCd(command: string, cwd: string): [string, string, stri
 	return undefined;
 }
 
+// Wrappers and assignments that may precede a command: `env X=1 git push`, `sudo git commit`.
+const PREFIX = String.raw`^(?:(?:env|sudo|command|nice|nohup|time)\s+(?:-\S+\s+)*|\w+=\S*\s+)*`;
+const GIT_OPTS = String.raw`git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)`;
+
+// A last pipeline stage that passes text through and exits 0 whatever the first stage did.
+const FILTER_STAGE = new RegExp(`${PREFIX}(?:head|tail|tee|cat|sort|uniq|wc|cut|sed|column|less|more|tr|nl)(?=\\s|$)`);
+
+// grep is a check unless it inverts or shows several kinds of line: `grep -E "fail|pass"` matches the failure too.
+const GREP_STAGE = new RegExp(`${PREFIX}(?:grep|egrep|rg)(?=\\s|$)`);
+const QUIET_GREP = /\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/;
+const INVERT_GREP = /\s(?:-[a-zA-Z]*v[a-zA-Z]*|--invert-match)(?=\s|$)/;
+const ALTERNATION = /(["'])(?:(?!\1)[^\n])*\|(?:(?!\1)[^\n])*\1/;
+
+// jq without -e and awk without exit print text and exit 0.
+const PRINT_STAGE = new RegExp(`${PREFIX}(?:jq|awk)(?=\\s|$)`);
+
+const READ_STAGE = new RegExp(
+	`${PREFIX}(?:echo|printf|cat|ls|pwd|date|true|head|tail|grep|rg|wc|find|jq|command\\s+-v|${GIT_OPTS}\\s+(?:log|status|diff|show|rev-parse|rev-list|branch|ls-files|ls-remote|ls-tree|remote|config|describe|shortlog|reflog|blame|show-ref|for-each-ref|cat-file|stash\\s+list))(?=\\s|$)`,
+);
+
+const GATED_WRITE = new RegExp(`${PREFIX}(?:${GIT_OPTS}\\s+(?:commit|push|merge)(?=\\s|$)|gh\\s+pr\\s+merge(?=\\s|$))`);
+
+/** The steps of `command` as written, quotes kept: the same cut as shellSteps, for reading a pattern. */
+function rawSteps(command: string): string[] {
+	const quoted: string[] = [];
+
+	const text = shellRuns(command)
+		.map(r => (r.code ? r.text : `\uE000${quoted.push(r.text) - 1}\uE001`))
+		.join("");
+
+	return text
+		.split(/(&&|\|\||[;|\n])/)
+		.filter((_, i) => i % 2 === 0)
+		.map(s => s.replace(/\uE000(\d+)\uE001/g, (_, n: string) => quoted[Number(n)]));
+}
+
+/** Whether a pipeline's last stage hides the first stage's failure; `raw` is that stage with its quotes. */
+function masks(last: string, raw: string): boolean {
+	if (FILTER_STAGE.test(last)) return true;
+
+	if (PRINT_STAGE.test(last)) return !/\s(?:-[a-zA-Z]*e[a-zA-Z]*|--exit-status)(?=\s|$)/.test(last) && !/\bexit\b/.test(raw);
+
+	return GREP_STAGE.test(last) && !QUIET_GREP.test(last) && (INVERT_GREP.test(last) || ALTERNATION.test(raw));
+}
+
+/**
+ * A pipeline whose last stage only filters text (`test | grep -E "fail|pass"`, `build 2>&1 | tail`),
+ * joined by && to a commit, push or merge: the pipeline exits with the filter's status, so the write
+ * runs even when the first stage failed. Returns the first stage, the filter, and the write. A
+ * `set -o pipefail` before the pipeline clears it.
+ */
+export function maskedGate(command: string): [string, string, string] | undefined {
+	const steps = shellSteps(command);
+	const raw = rawSteps(command);
+	let pipefail = false;
+
+	for (let i = 0; i < steps.length; ) {
+		const set = /^set\s+(?:([-+])[a-z]*o\s+pipefail|.*\s([-+])o\s+pipefail)\b/.exec(steps[i].text);
+
+		if (set) pipefail = (set[1] ?? set[2]) === "-";
+		let j = i;
+
+		while (steps[j].next === "|" && j + 1 < steps.length) j++;
+		const last = steps[j].text;
+
+		if (!pipefail && j > i && steps[j].next === "&&" && !READ_STAGE.test(steps[i].text) && masks(last, raw[j] ?? "")) {
+			for (let k = j + 1; k < steps.length; k++) {
+				if (GATED_WRITE.test(steps[k].text)) return [steps[i].text, last, steps[k].text];
+
+				// A later pipeline joined by && is still gated by this one.
+				if (steps[k].next !== "&&" && steps[k].next !== "|") break;
+			}
+		}
+
+		i = j + 1;
+	}
+
+	return undefined;
+}
+
+const MARKER_STEP = new RegExp(`${PREFIX}${GIT_OPTS}\\s+(add|commit|rebase|merge|cherry-pick|am|revert)(?=\\s|$)(.*)$`);
+const COMMIT_ALL = /(?:^|\s)-(?:-all|[a-zA-Z]*a[a-zA-Z]*)(?=\s|$)/;
+
+// A quoted pathspec ('' after masking) cannot be read, so it counts as the whole tree.
+const ADD_ALL = /^(?:-[a-zA-Z]*[Au][a-zA-Z]*|--all|--update|\.|:\/|:|'')$/;
+
+/** What `git add <args>` stages from the work tree: everything, these paths, or nothing checkable (-p). */
+function addScope(args: string[]): "all" | string[] {
+	if (args.some(a => /^(?:-[a-zA-Z]*[pi][a-zA-Z]*|--patch|--interactive)$/.test(a))) return [];
+
+	if (args.some(a => ADD_ALL.test(a))) return "all";
+
+	return args.filter(a => !a.startsWith("-"));
+}
+
+/**
+ * Files whose leftover conflict markers this command would commit: markers already staged, or markers in
+ * the work tree that the command stages first (git add in the same repository, or commit -a).
+ */
+export function markerFiles(command: string, cwd: string): string[] {
+	let dir = cwd;
+	const staged = new Map<string, "all" | string[]>();
+
+	for (const { text } of shellSteps(command)) {
+		// pushd, popd and builtin cd move the directory in ways this walk does not follow.
+		if (/^(?:pushd|popd|builtin\s+cd)\b/.test(text)) return [];
+		const cd = /^cd(?:\s+(\S+))?$/.exec(text);
+
+		// Quoted text is masked as '' by shellSteps, so a quoted or variable target cannot be resolved.
+		if (cd?.[1] && /^-|''|[$`]/.test(cd[1])) return [];
+
+		if (cd) {
+			dir = toAbs(cd[1] ?? homedir(), dir);
+			continue;
+		}
+
+		const m = MARKER_STEP.exec(text);
+
+		if (!m) continue;
+
+		if (/''|[$`]/.test(m[1])) return [];
+		const at = [...m[1].matchAll(/-C\s+(\S+)/g)].reduce((d, t) => toAbs(t[1], d), dir);
+		const args = m[3].split(/\s+/).filter(Boolean);
+
+		if (m[2] === "add") {
+			const before = staged.get(at) ?? [];
+			const scope = addScope(args);
+			staged.set(at, before === "all" || scope === "all" ? "all" : [...before, ...scope]);
+			continue;
+		}
+
+		if (m[2] === "commit" ? args.includes("--dry-run") : !args.includes("--continue")) continue;
+		const scope = m[2] === "commit" && COMMIT_ALL.test(m[3]) ? "all" : staged.get(at);
+		const checks = [["diff", "--cached", "--check"]];
+
+		if (scope === "all") checks.push(["diff", "--check"]);
+		else if (scope?.length) checks.push(["diff", "--check", "--", ...scope]);
+		const files = new Set<string>();
+
+		for (const check of checks) {
+			for (const line of git(check, at, true).out?.split("\n") ?? []) {
+				const hit = /^(.+?):\d+: leftover conflict marker$/.exec(line);
+
+				if (hit) files.add(hit[1]);
+			}
+		}
+
+		if (files.size > 0) return [...files];
+	}
+
+	return [];
+}
+
+const GH_CALL = /(?:^|[\s;&|(`$])gh\s+(?:api|pr|run|issue|repo|search|release|workflow)\b/;
+const POLL_FLOOR_S = 300;
+
+/**
+ * The shortest sleep of a while/until loop that calls gh, when it is under 5 minutes: every lane shares
+ * one GitHub identity (5,000 REST calls and 5,000 GraphQL points an hour), and 45-120 s CI watchers
+ * emptied it for the whole fleet (Nov-Dec 2026). A bounded for loop passes.
+ */
+export function ghPollSeconds(command: string): number | undefined {
+	const runs = shellRuns(command);
+
+	const code = runs
+		.filter(r => r.code)
+		.map(r => r.text)
+		.join(" ");
+
+	// "$(gh ...)" inside double quotes still runs gh.
+	const ghRuns = GH_CALL.test(code) || runs.some(r => !r.code && r.text.startsWith('"') && /\$\(\s*gh\s/.test(r.text));
+
+	if (!/\b(?:while|until)\b/.test(code) || !/\bdo\b/.test(code) || !ghRuns) return undefined;
+	// shortcut: the shortest sleep anywhere in the command counts, not per loop body; parse loop bodies if a mixed command is refused.
+	const secs = [...code.matchAll(/\bsleep\s+(\d*\.?\d+)([smh]?)(?=[\s;&|)]|$)/g)].map(m => Number(m[1]) * ({ m: 60, h: 3600 }[m[2]] ?? 1));
+	const least = Math.min(...secs);
+
+	return secs.length > 0 && least < POLL_FLOOR_S ? least : undefined;
+}
+
 /** The git stash steps of `command`, in order; quoted text is data, and a quoted cd or -C target ends the walk. */
 export function stashSteps(command: string, cwd: string): StashStep[] {
 	const steps: StashStep[] = [];
@@ -1065,10 +1278,16 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 	const refusedPops = new Set<string>();
 	/** Commands refused once for a git write after an unguarded cd; the same command asked again runs. */
 	const refusedChains = new Set<string>();
+	/** Full SHAs that appeared in any tool output this session: a SHA copied from output is one of these. */
+	const seenShas = new Set<string>();
+	/** Unseen SHAs already refused once; a command that repeats one runs. */
+	const refusedShas = new Set<string>();
 
 	/**
-	 * The older stash a bare pop in `command` would apply because the stash before it saves nothing:
-	 * a push earlier in the same command on a clean tree, or this session's last push in that repository.
+	 * Why a bare pop in `command` would apply a stash this work did not save: the stash before it saves
+	 * nothing (a push earlier in the same command on a clean tree, or this session's last push in that
+	 * repository), or, with no push of its own, the top stash was saved on another branch. The stash stack
+	 * is shared by every worktree of a repository, so the top entry may be another lane's.
 	 */
 	const foreignStash = (command: string, cwd: string): string | undefined => {
 		if (refusedPops.has(command)) return undefined;
@@ -1086,17 +1305,30 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 				continue;
 			}
 
+			const ownPush = pushed.has(top);
 			const savesNothing = pushed.get(top) ?? noopStashRepos.has(top);
 			pushed.set(top, false);
-
-			if (!savesNothing) continue;
 			const old = git(["stash", "list", "-1", "--format=%gd (%cr): %s"], top).out?.trim();
 
 			if (!old) continue;
-			noopStashRepos.delete(top);
+
+			if (savesNothing) {
+				noopStashRepos.delete(top);
+				refusedPops.add(command);
+
+				return `the git stash before this pop saves nothing (clean tree, or "No local changes to save" earlier in this session), so the bare pop would apply an older stash: ${old}.`;
+			}
+
+			if (ownPush) continue;
+			// The subject is "WIP on <branch>: ..." or "On <branch>: ..."; a detached HEAD reads "(no branch)".
+			const subject = git(["stash", "list", "-1", "--format=%s"], top).out?.trim() ?? "";
+			const saved = /^(?:WIP on|On) (.+?): /.exec(subject)?.[1];
+			const branch = git(["symbolic-ref", "--short", "-q", "HEAD"], top).out?.trim() || "(no branch)";
+
+			if (!saved || saved === branch) continue;
 			refusedPops.add(command);
 
-			return old;
+			return `the top stash was saved on branch '${saved}', but this worktree is on '${branch}'. Every worktree of a repository shares one stash stack, so it may be another lane's: ${old}.`;
 		}
 
 		return undefined;
@@ -1158,18 +1390,62 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			};
 		}
 
-		const oldStash = foreignStash(command, bashCwd);
+		const masked = refusedChains.has(command) ? undefined : maskedGate(command);
 
-		if (oldStash) {
+		if (masked) {
+			refusedChains.add(command);
+
 			return {
 				block: true,
-				reason: `[path-guard] the git stash before this pop saves nothing (clean tree, or "No local changes to save" earlier in this session), so the bare pop would apply an older stash: ${oldStash}. Name the stash (git stash list; git stash pop stash@{N}) or repeat this command if you mean it.`,
+				reason: `[path-guard] '${masked[2]}' runs only if the pipeline before it exits 0, but that pipeline exits with '${masked[1]}', which succeeds even when '${masked[0]}' fails. Start with set -o pipefail, check the first command's status before the write, or repeat this command if you mean it.`,
+			};
+		}
+
+		const markers = refusedChains.has(command) ? [] : markerFiles(command, bashCwd);
+
+		if (markers.length > 0) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] this command would commit leftover conflict markers (<<<<<<<, =======, >>>>>>>) in: ${markers.slice(0, MAX_SUGGESTIONS).join(", ")}. Resolve them first (git diff --check lists each line), or repeat this command if you mean it.`,
+			};
+		}
+
+		const poll = refusedChains.has(command) ? undefined : ghPollSeconds(command);
+
+		if (poll !== undefined) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] this loop calls gh every ${poll} s. Every lane shares one GitHub identity (5,000 REST calls and 5,000 GraphQL points an hour), and loops like this emptied it for the whole fleet. Sleep ${POLL_FLOOR_S} s or more between calls, or repeat this command if it stops after a few rounds.`,
+			};
+		}
+
+		const stashWhy = foreignStash(command, bashCwd);
+
+		if (stashWhy) {
+			return {
+				block: true,
+				reason: `[path-guard] ${stashWhy} Name the stash (git stash list; git stash pop stash@{N}) or repeat this command if you mean it.`,
 			};
 		}
 
 		const shas = inventedShas(command, bashCwd);
 
-		if (shas.length === 0) return undefined;
+		if (shas.length === 0) {
+			const unseen = unseenShas(remoteWrites(command), bashCwd, s => seenShas.has(s) || refusedShas.has(s));
+
+			if (unseen.length === 0) return undefined;
+
+			for (const sha of unseen) refusedShas.add(sha);
+
+			return {
+				block: true,
+				reason: `[path-guard] ${unseen.map(s => `'${s}'`).join(", ")} appeared in no tool output in this session and is not a commit in this clone, so it may be completed by hand. Copy a full SHA from output (gh api repos/{owner}/{repo}/pulls/<n> --jq .head.sha, git rev-parse), or repeat this command if you copied it from elsewhere.`,
+			};
+		}
 
 		return {
 			block: true,
@@ -1309,8 +1585,13 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			notices.delete(event.toolCallId);
 			const tracked = event.toolName === "bash" || event.toolName === "edit" || PATH_TOOLS.has(event.toolName);
 
-			if (!tracked) return undefined;
 			const text = event.content.map(b => b.text ?? "").join("\n");
+
+			if (seenShas.size > 10_000) seenShas.clear();
+
+			for (const sha of text.match(FULL_SHA) ?? []) seenShas.add(sha);
+
+			if (!tracked) return undefined;
 
 			if (!event.isError && event.toolName !== "bash") {
 				if (event.toolName !== "glob" && event.toolName !== "find") {
