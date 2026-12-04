@@ -686,7 +686,7 @@ export function herdrHints(command: string, text: string): string[] {
 export function missingCommitHints(command: string, text: string, cwd: string): string[] {
 	// Only git's own errors name its objects. -C, --git-dir, --work-tree, GIT_DIR, any cd or pushd, and a
 	// remote or container wrapper point git at another repository than cwd, so cwd cannot answer for it.
-	if (!/\bgit\s/.test(command) || /\s(?:-C|--chdir|--git-dir|--work-tree)|\bGIT_(?:DIR|WORK_TREE)=|\b(?:cd|pushd|ssh|docker|podman|kubectl|pct)\s/.test(command)) {
+	if (!/\bgit\s/.test(command) || /\s(?:-C|--chdir|--git-dir|--work-tree)|\bGIT_(?:DIR|WORK_TREE)=|\bcore\.worktree=|\b(?:cd|pushd|ssh|docker|podman|kubectl|pct)\s/.test(command)) {
 		return [];
 	}
 
