@@ -1089,6 +1089,32 @@ export function markerFiles(command: string, cwd: string): string[] {
 	return [];
 }
 
+const GH_CALL = /(?:^|[\s;&|(`$])gh\s+(?:api|pr|run|issue|repo|search|release|workflow)\b/;
+const POLL_FLOOR_S = 300;
+
+/**
+ * The shortest sleep of a while/until loop that calls gh, when it is under 5 minutes: every lane shares
+ * one GitHub identity (5,000 REST calls and 5,000 GraphQL points an hour), and 45-120 s CI watchers
+ * emptied it for the whole fleet (Nov-Dec 2026). A bounded for loop passes.
+ */
+export function ghPollSeconds(command: string): number | undefined {
+	const runs = shellRuns(command);
+
+	const code = runs
+		.filter(r => r.code)
+		.map(r => r.text)
+		.join(" ");
+
+	// "$(gh ...)" inside double quotes still runs gh.
+	const ghRuns = GH_CALL.test(code) || runs.some(r => !r.code && r.text.startsWith('"') && /\$\(\s*gh\s/.test(r.text));
+
+	if (!/\b(?:while|until)\b/.test(code) || !/\bdo\b/.test(code) || !ghRuns) return undefined;
+	const secs = [...code.matchAll(/\bsleep\s+(\d+(?:\.\d+)?)([sm]?)(?=[\s;&|)]|$)/g)].map(m => Number(m[1]) * (m[2] === "m" ? 60 : 1));
+	const least = Math.min(...secs);
+
+	return secs.length > 0 && least < POLL_FLOOR_S ? least : undefined;
+}
+
 /** The git stash steps of `command`, in order; quoted text is data, and a quoted cd or -C target ends the walk. */
 export function stashSteps(command: string, cwd: string): StashStep[] {
 	const steps: StashStep[] = [];
@@ -1333,6 +1359,17 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			return {
 				block: true,
 				reason: `[path-guard] this command would commit leftover conflict markers (<<<<<<<, =======, >>>>>>>) in: ${markers.slice(0, MAX_SUGGESTIONS).join(", ")}. Resolve them first (git diff --check lists each line), or repeat this command if you mean it.`,
+			};
+		}
+
+		const poll = refusedChains.has(command) ? undefined : ghPollSeconds(command);
+
+		if (poll !== undefined) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] this loop calls gh every ${poll} s. Every lane shares one GitHub identity (5,000 REST calls and 5,000 GraphQL points an hour), and loops like this emptied it for the whole fleet. Sleep ${POLL_FLOOR_S} s or more between calls, or repeat this command if it stops after a few rounds.`,
 			};
 		}
 

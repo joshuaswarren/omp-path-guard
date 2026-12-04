@@ -545,6 +545,32 @@ describe("bash: git write after a cd that may fail", () => {
 	});
 });
 
+describe("bash: gh polling loop on the shared identity", () => {
+	test("a while/until loop that calls gh with a sleep under 300 s is refused once", () => {
+		const { call } = load();
+		const command = "while true; do gh pr checks 5 -R o/r; sleep 60; done";
+		const held = call("bash", { command, cwd: code });
+		expect(held && "reason" in held ? held.reason : "").toContain("every 60 s");
+		expect(call("bash", { command, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: 'until [ "$(gh pr view 5 --json state -q .state)" = MERGED ]; do sleep 45; done', cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "while :; do s=$(gh api repos/o/r/pulls/5); sleep 2m; done", cwd: code })).toMatchObject({ block: true });
+	});
+
+	test("slow loops, bounded for loops, loops without gh, and quoted text run unchanged", () => {
+		const { call } = load();
+
+		for (const command of [
+			"while true; do gh pr checks 5; sleep 300; done",
+			"for i in $(seq 1 10); do gh pr view 5; sleep 20; done",
+			"while true; do curl -s localhost; sleep 5; done",
+			'echo "while true; do gh pr checks; sleep 5; done"',
+			"gh pr checks 5 --watch",
+		]) {
+			expect(call("bash", { command, cwd: code })).toBeUndefined();
+		}
+	});
+});
+
 describe("bash: git write gated by a pipeline whose filter hides the failure", () => {
 	test("test | grep && commit && push, and build | tail && commit, are refused once", () => {
 		const { call } = load();
