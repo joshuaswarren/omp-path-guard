@@ -558,6 +558,8 @@ describe("bash: git write gated by a pipeline whose filter hides the failure", (
 		expect(call("bash", { command: "bun test | tail -2 && sudo git push", cwd: code })).toMatchObject({ block: true });
 		expect(call("bash", { command: "bun test | tail -4; set -o pipefail; x | tail && env A=1 git push", cwd: code })).toBeUndefined();
 		expect(call("bash", { command: "set -o pipefail; set +o pipefail; bun test | tail -6 && git push", cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: 'bun test | grep -v "snapshot" && git push', cwd: code })).toMatchObject({ block: true });
+		expect(call("bash", { command: "bun test | jq . && git push", cwd: code })).toMatchObject({ block: true });
 	});
 
 	test("pipefail, grep -q checks, read-only first stages, ; separators and no write run unchanged", () => {
@@ -569,6 +571,11 @@ describe("bash: git write gated by a pipeline whose filter hides the failure", (
 			'bun test 2>&1 | grep -q "0 fail" && git push',
 			'bun test 2>&1 | grep "0 failures" && git push',
 			"git -C sub log --oneline | head -3 && git push",
+			"env CI=1 git log | head -2 && git push",
+			"git rev-list HEAD | wc -l && git push",
+			'grep -E "warn|err" build.log; bun test | grep -c "0 failures" && git push',
+			"bun test | jq -e .ok && git push",
+			"bun test | tail -7 && git merge-tree a b",
 			"git log --oneline | head -3 && git push",
 			"echo done | tee -a log && git commit -m x",
 			"bun test | tail -3; git status",

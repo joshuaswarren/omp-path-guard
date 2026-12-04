@@ -941,24 +941,44 @@ const PREFIX = String.raw`^(?:(?:env|sudo|command|nice|nohup|time)\s+(?:-\S+\s+)
 const GIT_OPTS = String.raw`git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)`;
 
 // A last pipeline stage that passes text through and exits 0 whatever the first stage did.
-const FILTER_STAGE = new RegExp(`${PREFIX}(?:head|tail|tee|cat|sort|uniq|wc|cut|sed|column|less|more|tr)\\b`);
+const FILTER_STAGE = new RegExp(`${PREFIX}(?:head|tail|tee|cat|sort|uniq|wc|cut|sed|column|less|more|tr|nl)(?=\\s|$)`);
 
-// grep is a check unless it shows several kinds of line: `grep -E "fail|pass"` matches the failure too.
-const GREP_STAGE = new RegExp(`${PREFIX}(?:grep|egrep|rg)\\b`);
+// grep is a check unless it inverts or shows several kinds of line: `grep -E "fail|pass"` matches the failure too.
+const GREP_STAGE = new RegExp(`${PREFIX}(?:grep|egrep|rg)(?=\\s|$)`);
 const QUIET_GREP = /\s(?:-[a-zA-Z]*q[a-zA-Z]*|--quiet|--silent)(?=\s|$)/;
-const DISPLAY_GREP = /\|\s*(?:grep|egrep|rg)\b[^\n;&|]*?(["'])(?:(?!\1)[^\n])*\|(?:(?!\1)[^\n])*\1/;
+const INVERT_GREP = /\s(?:-[a-zA-Z]*v[a-zA-Z]*|--invert-match)(?=\s|$)/;
+const ALTERNATION = /(["'])(?:(?!\1)[^\n])*\|(?:(?!\1)[^\n])*\1/;
+
+// jq without -e and awk without exit print text and exit 0.
+const PRINT_STAGE = new RegExp(`${PREFIX}(?:jq|awk)(?=\\s|$)`);
 
 const READ_STAGE = new RegExp(
-	`^(?:echo|printf|cat|ls|pwd|date|true|head|tail|grep|rg|wc|find|jq|${GIT_OPTS}\\s+(?:log|status|diff|show|rev-parse|branch|ls-files|remote|config|describe|shortlog|reflog))\\b`,
+	`${PREFIX}(?:echo|printf|cat|ls|pwd|date|true|head|tail|grep|rg|wc|find|jq|command\\s+-v|${GIT_OPTS}\\s+(?:log|status|diff|show|rev-parse|rev-list|branch|ls-files|ls-remote|ls-tree|remote|config|describe|shortlog|reflog|blame|show-ref|for-each-ref|cat-file|stash\\s+list))(?=\\s|$)`,
 );
 
-const GATED_WRITE = new RegExp(`${PREFIX}(?:${GIT_OPTS}\\s+(?:commit|push|merge)\\b|gh\\s+pr\\s+merge\\b)`);
+const GATED_WRITE = new RegExp(`${PREFIX}(?:${GIT_OPTS}\\s+(?:commit|push|merge)(?=\\s|$)|gh\\s+pr\\s+merge(?=\\s|$))`);
 
-/** Whether a pipeline's last stage hides the first stage's failure. */
-function masks(last: string, command: string): boolean {
+/** The steps of `command` as written, quotes kept: the same cut as shellSteps, for reading a pattern. */
+function rawSteps(command: string): string[] {
+	const quoted: string[] = [];
+
+	const text = shellRuns(command)
+		.map(r => (r.code ? r.text : `\uE000${quoted.push(r.text) - 1}\uE001`))
+		.join("");
+
+	return text
+		.split(/(&&|\|\||[;|\n])/)
+		.filter((_, i) => i % 2 === 0)
+		.map(s => s.replace(/\uE000(\d+)\uE001/g, (_, n: string) => quoted[Number(n)]));
+}
+
+/** Whether a pipeline's last stage hides the first stage's failure; `raw` is that stage with its quotes. */
+function masks(last: string, raw: string): boolean {
 	if (FILTER_STAGE.test(last)) return true;
 
-	return GREP_STAGE.test(last) && !QUIET_GREP.test(last) && DISPLAY_GREP.test(command);
+	if (PRINT_STAGE.test(last)) return !/\s(?:-[a-zA-Z]*e[a-zA-Z]*|--exit-status)(?=\s|$)/.test(last) && !/\bexit\b/.test(raw);
+
+	return GREP_STAGE.test(last) && !QUIET_GREP.test(last) && (INVERT_GREP.test(last) || ALTERNATION.test(raw));
 }
 
 /**
@@ -969,6 +989,7 @@ function masks(last: string, command: string): boolean {
  */
 export function maskedGate(command: string): [string, string, string] | undefined {
 	const steps = shellSteps(command);
+	const raw = rawSteps(command);
 	let pipefail = false;
 
 	for (let i = 0; i < steps.length; ) {
@@ -980,7 +1001,7 @@ export function maskedGate(command: string): [string, string, string] | undefine
 		while (steps[j].next === "|" && j + 1 < steps.length) j++;
 		const last = steps[j].text;
 
-		if (!pipefail && j > i && steps[j].next === "&&" && !READ_STAGE.test(steps[i].text) && masks(last, command)) {
+		if (!pipefail && j > i && steps[j].next === "&&" && !READ_STAGE.test(steps[i].text) && masks(last, raw[j] ?? "")) {
 			for (let k = j + 1; k < steps.length; k++) {
 				if (GATED_WRITE.test(steps[k].text)) return [steps[i].text, last, steps[k].text];
 
@@ -995,15 +1016,17 @@ export function maskedGate(command: string): [string, string, string] | undefine
 	return undefined;
 }
 
-const MARKER_STEP = new RegExp(`${PREFIX}${GIT_OPTS}\\s+(add|commit|rebase|merge|cherry-pick|am|revert)\\b(.*)$`);
+const MARKER_STEP = new RegExp(`${PREFIX}${GIT_OPTS}\\s+(add|commit|rebase|merge|cherry-pick|am|revert)(?=\\s|$)(.*)$`);
 const COMMIT_ALL = /(?:^|\s)-(?:-all|[a-zA-Z]*a[a-zA-Z]*)(?=\s|$)/;
-const ADD_ALL = /^(?:-A|--all|-u|--update|\.|:\/|:)$/;
+
+// A quoted pathspec ('' after masking) cannot be read, so it counts as the whole tree.
+const ADD_ALL = /^(?:-[a-zA-Z]*[Au][a-zA-Z]*|--all|--update|\.|:\/|:|'')$/;
 
 /** What `git add <args>` stages from the work tree: everything, these paths, or nothing checkable (-p). */
 function addScope(args: string[]): "all" | string[] {
-	if (args.some(a => ADD_ALL.test(a))) return "all";
+	if (args.some(a => /^(?:-[a-zA-Z]*[pi][a-zA-Z]*|--patch|--interactive)$/.test(a))) return [];
 
-	if (args.some(a => /^(?:-p|--patch|-i|--interactive)$/.test(a))) return [];
+	if (args.some(a => ADD_ALL.test(a))) return "all";
 
 	return args.filter(a => !a.startsWith("-"));
 }
@@ -1017,6 +1040,8 @@ export function markerFiles(command: string, cwd: string): string[] {
 	const staged = new Map<string, "all" | string[]>();
 
 	for (const { text } of shellSteps(command)) {
+		// pushd, popd and builtin cd move the directory in ways this walk does not follow.
+		if (/^(?:pushd|popd|builtin\s+cd)\b/.test(text)) return [];
 		const cd = /^cd(?:\s+(\S+))?$/.exec(text);
 
 		// Quoted text is masked as '' by shellSteps, so a quoted or variable target cannot be resolved.
