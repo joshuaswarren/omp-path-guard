@@ -1123,7 +1123,8 @@ export function markerFiles(command: string, cwd: string): string[] {
 	return [];
 }
 
-const PROC_MATCH = /\bp(?:grep|kill)\s+(?:-\w+\s+)*-[a-zA-Z]*f[a-zA-Z]*\s+(?:-\w+\s+)*(\S+)/;
+// The pattern after -f and any options or --: a quoted string whole, or a bare word up to shell punctuation.
+const PROC_MATCH = /\bp(?:grep|kill)\s+(?:-\w+\s+)*-[a-zA-Z]*f[a-zA-Z]*\s+(?:-\w+\s+)*(?:--\s+)?("[^"]*"|'[^']*'|[^\s;&|)]+)/;
 
 /**
  * The pattern of a `pgrep -f`/`pkill -f` inside a quoted ssh or `bash -c` script: that shell's own command
@@ -1137,7 +1138,7 @@ export function selfMatchingPattern(command: string): string | undefined {
 		const before = runs[i - 1];
 
 		if (runs[i].code || !before.code || !/(?:\bssh\b[^;&|\n]*|\b(?:ba)?sh\s+-c\s*)$/.test(before.text)) continue;
-		const pattern = PROC_MATCH.exec(runs[i].text)?.[1]?.replace(/^["'\\]+|["'\\]+$/g, "");
+		const pattern = PROC_MATCH.exec(runs[i].text)?.[1]?.replace(/^(["'])(.*)\1$/, "$2");
 
 		if (pattern && !pattern.includes("[")) return pattern;
 	}

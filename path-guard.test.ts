@@ -607,9 +607,13 @@ describe("bash: pgrep -f that matches its own shell", () => {
 		const { call } = load();
 		const command = `ssh lab 'while pgrep -f "bash build-aurora-trial.sh" >/dev/null; do sleep 30; done'`;
 		const held = call("bash", { command, cwd: code });
-		expect(held && "reason" in held ? held.reason : "").toContain("[b]ash");
+		expect(held && "reason" in held ? held.reason : "").toContain("[b]ash build-aurora-trial.sh");
 		expect(call("bash", { command, cwd: code })).toBeUndefined();
 		expect(call("bash", { command: "bash -c 'pkill -f worker.py'", cwd: code })).toMatchObject({ block: true });
+		const dashed = call("bash", { command: "ssh lab 'pgrep -f -- build-aurora-trial.sh; uptime'", cwd: code });
+		expect(dashed && "reason" in dashed ? dashed.reason : "").toContain("'[b]uild-aurora-trial.sh'");
+		const quoted = call("bash", { command: `ssh lab 'pgrep -f "bash build.sh"'`, cwd: code });
+		expect(quoted && "reason" in quoted ? quoted.reason : "").toContain("'[b]ash build.sh'");
 	});
 
 	test("a bracketed pattern, a local pgrep, pgrep without -f, and other quoted text run unchanged", () => {
