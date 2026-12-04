@@ -1109,7 +1109,8 @@ export function ghPollSeconds(command: string): number | undefined {
 	const ghRuns = GH_CALL.test(code) || runs.some(r => !r.code && r.text.startsWith('"') && /\$\(\s*gh\s/.test(r.text));
 
 	if (!/\b(?:while|until)\b/.test(code) || !/\bdo\b/.test(code) || !ghRuns) return undefined;
-	const secs = [...code.matchAll(/\bsleep\s+(\d+(?:\.\d+)?)([sm]?)(?=[\s;&|)]|$)/g)].map(m => Number(m[1]) * (m[2] === "m" ? 60 : 1));
+	// shortcut: the shortest sleep anywhere in the command counts, not per loop body; parse loop bodies if a mixed command is refused.
+	const secs = [...code.matchAll(/\bsleep\s+(\d*\.?\d+)([smh]?)(?=[\s;&|)]|$)/g)].map(m => Number(m[1]) * ({ m: 60, h: 3600 }[m[2]] ?? 1));
 	const least = Math.min(...secs);
 
 	return secs.length > 0 && least < POLL_FLOOR_S ? least : undefined;
