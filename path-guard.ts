@@ -1250,8 +1250,10 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 	const refusedShas = new Set<string>();
 
 	/**
-	 * The older stash a bare pop in `command` would apply because the stash before it saves nothing:
-	 * a push earlier in the same command on a clean tree, or this session's last push in that repository.
+	 * Why a bare pop in `command` would apply a stash this work did not save: the stash before it saves
+	 * nothing (a push earlier in the same command on a clean tree, or this session's last push in that
+	 * repository), or, with no push of its own, the top stash was saved on another branch. The stash stack
+	 * is shared by every worktree of a repository, so the top entry may be another lane's.
 	 */
 	const foreignStash = (command: string, cwd: string): string | undefined => {
 		if (refusedPops.has(command)) return undefined;
@@ -1269,17 +1271,29 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 				continue;
 			}
 
+			const ownPush = pushed.has(top);
 			const savesNothing = pushed.get(top) ?? noopStashRepos.has(top);
 			pushed.set(top, false);
-
-			if (!savesNothing) continue;
 			const old = git(["stash", "list", "-1", "--format=%gd (%cr): %s"], top).out?.trim();
 
 			if (!old) continue;
-			noopStashRepos.delete(top);
+
+			if (savesNothing) {
+				noopStashRepos.delete(top);
+				refusedPops.add(command);
+
+				return `the git stash before this pop saves nothing (clean tree, or "No local changes to save" earlier in this session), so the bare pop would apply an older stash: ${old}.`;
+			}
+
+			if (ownPush) continue;
+			// %s is "WIP on <branch>: ..." or "On <branch>: ..."; a detached HEAD reads "(no branch)".
+			const saved = /: (?:WIP on|On) (.+?): /.exec(old)?.[1];
+			const branch = git(["symbolic-ref", "--short", "-q", "HEAD"], top).out?.trim() || "(no branch)";
+
+			if (!saved || saved === branch) continue;
 			refusedPops.add(command);
 
-			return old;
+			return `the top stash was saved on branch '${saved}', but this worktree is on '${branch}'. Every worktree of a repository shares one stash stack, so it may be another lane's: ${old}.`;
 		}
 
 		return undefined;
@@ -1374,12 +1388,12 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			};
 		}
 
-		const oldStash = foreignStash(command, bashCwd);
+		const stashWhy = foreignStash(command, bashCwd);
 
-		if (oldStash) {
+		if (stashWhy) {
 			return {
 				block: true,
-				reason: `[path-guard] the git stash before this pop saves nothing (clean tree, or "No local changes to save" earlier in this session), so the bare pop would apply an older stash: ${oldStash}. Name the stash (git stash list; git stash pop stash@{N}) or repeat this command if you mean it.`,
+				reason: `[path-guard] ${stashWhy} Name the stash (git stash list; git stash pop stash@{N}) or repeat this command if you mean it.`,
 			};
 		}
 
