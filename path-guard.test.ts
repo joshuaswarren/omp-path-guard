@@ -858,6 +858,85 @@ describe("read: ssh:// size cap", () => {
 	});
 });
 
+describe("bash: broad find and recursive grep", () => {
+	const home = homedir();
+
+	test("broad find over home, root, scratch, src, or a git repo root is refused once and names fast alternatives", () => {
+		for (const command of [
+			"find ~ -name '*.ts'",
+			`find ${home}/scratch -name '*.log'`,
+			'find "$HOME/src" -type f',
+			"find / -name path-guard.ts",
+			"cd ~ && find . -name '*.md'",
+			"find . -name '*.ts'",
+			"LC_ALL=C find ~/src -name '*.py'",
+		]) {
+			const { call } = load();
+			const first = call("bash", { command });
+			expect(first).toEqual({ block: true, reason: expect.stringContaining("fd") });
+			expect(first).toEqual({ block: true, reason: expect.stringContaining("plocate") });
+			// Repeat exact command runs unchanged (refuse-once).
+			expect(call("bash", { command })).toBeUndefined();
+		}
+	});
+
+	test("bounded, narrow, or non-broad find commands run unchanged", () => {
+		const { call } = load();
+
+		for (const command of [
+			"find ~ -maxdepth 2 -name '*.ts'",
+			"find . -maxdepth 1 -type f",
+			"find /etc -name '*.conf'",
+			"find /tmp/sub -name '*.log'",
+			"find . -name '*.tmp' -delete",
+			"find src/sub -name '*.ts'",
+			"fd path-guard ~",
+		]) {
+			expect(call("bash", { command })).toBeUndefined();
+		}
+	});
+
+	test("recursive grep over directories or broad roots is refused once and redirects to rg", () => {
+		for (const command of [
+			"grep -rn foo .",
+			"grep -R 'needle' ~/src",
+			"grep -rnI foo",
+			`egrep -r bar ${home}/scratch`,
+			"LC_ALL=C grep --recursive foo .",
+			"grep -r -e foo ~/src",
+			`grep -rn --exclude-dir=.git foo ${home}`,
+		]) {
+			const { call } = load();
+			const first = call("bash", { command });
+			expect(first).toEqual({ block: true, reason: expect.stringContaining("rg") });
+			// Repeat exact command runs unchanged (refuse-once).
+			expect(call("bash", { command })).toBeUndefined();
+		}
+	});
+
+	test("non-recursive grep, git grep, rg, single-file grep, excluded subdir grep, quoted text, and ssh run unchanged", () => {
+		const { call } = load();
+
+		for (const command of [
+			"grep foo README.md",
+			"cat README.md | grep -n foo",
+			"git grep foo",
+			"rg foo ~/src",
+			"grep -rn --exclude-dir=.git foo src/sub",
+			"grep -r foo README.md",
+			"grep -e -r README.md",
+			'echo "find ~ -name foo"',
+			"agent-note papercut 'grep -rn foo .'",
+			"cat <<'EOF'\nfind / -name x\nEOF",
+			"ls # find ~ -name foo",
+			"ssh host find ~ -name foo",
+			"ssh host 'grep -rn foo ~'",
+		]) {
+			expect(call("bash", { command })).toBeUndefined();
+		}
+	});
+});
+
 describe("leaves real paths alone and fails open", () => {
 	const SLOW_GIT_TEST_MS = 15_000; // two git calls are killed at 2 s each
 

@@ -1215,6 +1215,333 @@ export function commandHomeTypos(command: string, home = homedir()): string[] {
 	return [...new Set(shellRuns(command).flatMap(r => (r.code ? homeTypos(r.text, home) : [])))];
 }
 
+/** Expand ~, $HOME, or ${HOME} at the start of a shell path token. */
+function expandShellHome(token: string, home = homedir()): string {
+	if (token === "~" || token === "$HOME" || token === "${HOME}") return home;
+
+	if (token.startsWith("~/")) return join(home, token.slice(2));
+
+	if (token.startsWith("$HOME/")) return join(home, token.slice(6));
+
+	if (token.startsWith("${HOME}/")) return join(home, token.slice(8));
+
+	return token;
+}
+
+/** Tokenize one shell step, stripping single/double quotes and redirections while keeping token boundaries. */
+function tokenizeStep(raw: string): string[] {
+	const cleaned = raw.trim().replace(/^[({]\s*|\s*[)}]$/g, "");
+	const tokens: string[] = [];
+	let cur = "";
+	let inToken = false;
+	let quote = "";
+
+	for (let i = 0; i < cleaned.length; i++) {
+		const c = cleaned[i];
+
+		if (quote !== "") {
+			if (c === "\\" && quote === '"' && i + 1 < cleaned.length) {
+				cur += cleaned[++i];
+			} else if (c === quote) {
+				quote = "";
+			} else {
+				cur += c;
+			}
+
+			continue;
+		}
+
+		if (c === "#" && !inToken) break;
+
+		if (c === "'" || c === '"') {
+			quote = c;
+			inToken = true;
+		} else if (c === "\\" && i + 1 < cleaned.length) {
+			cur += cleaned[++i];
+			inToken = true;
+		} else if (/\s/.test(c)) {
+			if (inToken) {
+				tokens.push(cur);
+				cur = "";
+				inToken = false;
+			}
+		} else {
+			cur += c;
+			inToken = true;
+		}
+	}
+
+	if (inToken) tokens.push(cur);
+
+	// Drop redirection tokens (e.g. 2>/dev/null, >/tmp/out, 2>&1).
+	const out: string[] = [];
+
+	for (let i = 0; i < tokens.length; i++) {
+		const t = tokens[i];
+
+		if (/^\d*[<>]+&\d+$/.test(t) || /^\d*[<>]+\S+$/.test(t)) continue;
+
+		if (/^\d*[<>]+$/.test(t)) {
+			i++;
+			continue;
+		}
+
+		out.push(t);
+	}
+
+	return out;
+}
+
+/** Skip leading VAR=val assignments and simple command wrappers (env, nice, ionice, sudo, command, time). */
+function unwrapCommand(tokens: string[]): string[] {
+	let i = 0;
+
+	while (i < tokens.length) {
+		const t = tokens[i];
+
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+			i++;
+			continue;
+		}
+
+		const base = basename(t);
+
+		if (base === "command" || base === "time") {
+			i++;
+
+			while (i < tokens.length && tokens[i].startsWith("-")) i++;
+			continue;
+		}
+
+		if (base === "env" || base === "sudo" || base === "nice" || base === "ionice") {
+			i++;
+
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				const opt = tokens[i++];
+
+				if (
+					(base === "nice" && opt === "-n") ||
+					(base === "ionice" && (opt === "-c" || opt === "-n")) ||
+					(base === "sudo" && (opt === "-u" || opt === "-g")) ||
+					(base === "env" && (opt === "-u" || opt === "-C"))
+				) {
+					i++;
+				}
+			}
+
+			continue;
+		}
+
+		break;
+	}
+
+	return tokens.slice(i);
+}
+
+const BROAD_SYSTEM_ROOTS = new Set(["/", "/home", "/Users", "/var", "/usr", "/opt", "/srv"]);
+const BROAD_HOME_DIRS = ["src", "scratch", "worktrees"];
+
+function isBroadSearchRoot(abs: string, home = homedir()): boolean {
+	if (BROAD_SYSTEM_ROOTS.has(abs) || abs === home) return true;
+
+	return BROAD_HOME_DIRS.some(sub => abs === join(home, sub));
+}
+
+const FIND_ACTIONS = new Set(["-delete", "-exec", "-execdir", "-ok", "-okdir"]);
+
+const GREP_VALUE_OPTS = new Set([
+	"-e",
+	"-f",
+	"-m",
+	"-A",
+	"-B",
+	"-C",
+	"-d",
+	"-D",
+	"--regexp",
+	"--file",
+	"--max-count",
+	"--after-context",
+	"--before-context",
+	"--context",
+	"--devices",
+	"--directories",
+	"--exclude",
+	"--exclude-from",
+	"--exclude-dir",
+	"--include",
+	"--label",
+	"--binary-files",
+	"--color",
+	"--colour",
+]);
+
+/**
+ * A bash `find` over a broad root (/, ~, ~/src, ~/scratch, a git repo root) without `-maxdepth <= 2`,
+ * or a recursive `grep -r`/`-R` over a broad root or un-excluded directory: these walk `.git`,
+ * `node_modules`, and build trees slowly and drive host I/O when `fd`, `rg`, or `plocate` answer in ms.
+ */
+export function slowSearchCommand(
+	command: string,
+	cwd: string,
+	home = homedir(),
+): { kind: "find" | "grep"; target: string } | undefined {
+	const steps = shellSteps(command);
+	const raw = rawSteps(command);
+	let dir = cwd;
+
+	for (let s = 0; s < steps.length; s++) {
+		const rawStep = raw[s] ?? "";
+		const tokens = unwrapCommand(tokenizeStep(rawStep));
+
+		if (tokens.length === 0) continue;
+		const cmd = basename(tokens[0]);
+
+		if (cmd === "cd") {
+			const dest = tokens[1] ?? home;
+			dir = resolve(dir, expandShellHome(dest, home));
+			continue;
+		}
+
+		if (cmd === "find") {
+			let i = 1;
+
+			while (i < tokens.length) {
+				const t = tokens[i];
+
+				if (t === "-H" || t === "-L" || t === "-P" || /^-O[0-3]$/.test(t)) {
+					i++;
+				} else if (t === "-D") {
+					i += 2;
+				} else {
+					break;
+				}
+			}
+
+			const roots: string[] = [];
+
+			while (i < tokens.length && !/^(?:-|!|\(|,)/.test(tokens[i])) {
+				roots.push(tokens[i++]);
+			}
+
+			if (roots.length === 0) roots.push(".");
+
+			let bounded = false;
+			let hasAction = false;
+
+			for (let j = i; j < tokens.length; j++) {
+				if (tokens[j] === "-maxdepth" && j + 1 < tokens.length) {
+					const depth = Number(tokens[j + 1]);
+
+					if (Number.isInteger(depth) && depth >= 0 && depth <= 2) bounded = true;
+				}
+
+				if (FIND_ACTIONS.has(tokens[j])) hasAction = true;
+			}
+
+			if (bounded) continue;
+
+			for (const root of roots) {
+				const abs = resolve(dir, expandShellHome(root, home));
+
+				if (isBroadSearchRoot(abs, home)) return { kind: "find", target: root };
+
+				if (!hasAction && existsSync(join(abs, ".git"))) return { kind: "find", target: root };
+			}
+
+			continue;
+		}
+
+		if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep") {
+			let recursive = false;
+			let hasExcludeDir = false;
+			let hasExplicitPattern = false;
+			const positional: string[] = [];
+			let afterDoubleDash = false;
+
+			for (let i = 1; i < tokens.length; i++) {
+				const t = tokens[i];
+
+				if (afterDoubleDash) {
+					positional.push(t);
+					continue;
+				}
+
+				if (t === "--") {
+					afterDoubleDash = true;
+					continue;
+				}
+
+				if (t === "--recursive" || t === "--dereference-recursive") {
+					recursive = true;
+					continue;
+				}
+
+				if (t.startsWith("--exclude-dir=")) {
+					hasExcludeDir = true;
+					continue;
+				}
+
+				if (t.startsWith("--regexp=") || t.startsWith("--file=")) {
+					hasExplicitPattern = true;
+					continue;
+				}
+
+				if (GREP_VALUE_OPTS.has(t)) {
+					if (t === "--exclude-dir") hasExcludeDir = true;
+
+					if (t === "-e" || t === "-f" || t === "--regexp" || t === "--file") hasExplicitPattern = true;
+					i++;
+					continue;
+				}
+
+				if (t.startsWith("--")) continue;
+
+				if (t.startsWith("-") && t.length > 1) {
+					const flags = t.slice(1);
+
+					for (let f = 0; f < flags.length; f++) {
+						const ch = flags[f];
+
+						if (ch === "r" || ch === "R") recursive = true;
+
+						if (ch === "e" || ch === "f") {
+							hasExplicitPattern = true;
+
+							// Short option with attached value (-efoo) consumes rest of token; bare (-e) consumes next token.
+							if (f === flags.length - 1) i++;
+							break;
+						}
+
+						if (ch === "m" || ch === "A" || ch === "B" || ch === "C" || ch === "d" || ch === "D") {
+							if (f === flags.length - 1) i++;
+							break;
+						}
+					}
+
+					continue;
+				}
+
+				positional.push(t);
+			}
+
+			if (!recursive) continue;
+			const targets = hasExplicitPattern ? positional : positional.slice(1);
+			const searchTargets = targets.length > 0 ? targets : ["."];
+
+			for (const target of searchTargets) {
+				const abs = resolve(dir, expandShellHome(target, home));
+
+				if (isBroadSearchRoot(abs, home)) return { kind: "grep", target };
+
+				if (!hasExcludeDir && (!existsSync(abs) || isDir(abs))) return { kind: "grep", target };
+			}
+		}
+	}
+
+	return undefined;
+}
+
 /**
  * A bash command that reads the asked-for part of a remote file the ssh:// reader refused as too large.
  * ssh hands its arguments to the remote shell, so a path or host with any shell syntax gets no command.
@@ -1454,6 +1781,20 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			return {
 				block: true,
 				reason: `[path-guard] pgrep/pkill -f '${selfMatch}' runs inside a quoted ssh or bash -c script, and that shell's own command line contains '${selfMatch}', so it matches itself: a wait loop never ends and a kill takes its own shell. Bracket one character ('[${selfMatch[0]}]${selfMatch.slice(1)}') so the pattern cannot match its own text, or repeat this command if you mean it.`,
+			};
+		}
+
+		const slowSearch = refusedChains.has(command) ? undefined : slowSearchCommand(command, bashCwd);
+
+		if (slowSearch) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason:
+					slowSearch.kind === "find"
+						? `[path-guard] broad 'find ${slowSearch.target}' walks unignored trees (.git, node_modules, target) slowly and drives host I/O. Use 'fd' (git-aware, fast), 'plocate <name>' (instant indexed lookup), or the built-in glob/fffind tools instead, add '-maxdepth 2' / narrow the path, or repeat this exact command if you need find.`
+						: `[path-guard] recursive grep over '${slowSearch.target}' scans unignored trees (.git, node_modules, build artifacts) slowly. Use 'rg' (ripgrep, git-aware and much faster) or the built-in grep/ffgrep tools instead, narrow the path with '--exclude-dir', or repeat this exact command if you need grep.`,
 			};
 		}
 
