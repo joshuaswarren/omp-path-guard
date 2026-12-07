@@ -1306,14 +1306,28 @@ function unwrapCommand(tokens: string[]): string[] {
 
 		const base = basename(t);
 
-		if (base === "command" || base === "time") {
+		if (base === "command" || base === "time" || base === "nohup") {
 			i++;
 
 			while (i < tokens.length && tokens[i].startsWith("-")) i++;
 			continue;
 		}
 
-		if (base === "env" || base === "sudo" || base === "nice" || base === "ionice") {
+		if (base === "timeout") {
+			i++;
+
+			while (i < tokens.length && tokens[i].startsWith("-")) {
+				const opt = tokens[i++];
+
+				if (opt === "-k" || opt === "-s" || opt === "--kill-after" || opt === "--signal") i++;
+			}
+
+			// Skip the duration argument (e.g. 60, 30s, 2m).
+			if (i < tokens.length) i++;
+			continue;
+		}
+
+		if (base === "env" || base === "sudo" || base === "nice" || base === "ionice" || base === "stdbuf") {
 			i++;
 
 			while (i < tokens.length && tokens[i].startsWith("-")) {
@@ -1323,7 +1337,8 @@ function unwrapCommand(tokens: string[]): string[] {
 					(base === "nice" && opt === "-n") ||
 					(base === "ionice" && (opt === "-c" || opt === "-n")) ||
 					(base === "sudo" && (opt === "-u" || opt === "-g")) ||
-					(base === "env" && (opt === "-u" || opt === "-C"))
+					(base === "env" && (opt === "-u" || opt === "-C")) ||
+					(base === "stdbuf" && (opt === "-i" || opt === "-o" || opt === "-e"))
 				) {
 					i++;
 				}
@@ -1347,7 +1362,7 @@ function isBroadSearchRoot(abs: string, home = homedir()): boolean {
 	return BROAD_HOME_DIRS.some(sub => abs === join(home, sub));
 }
 
-const FIND_ACTIONS = new Set(["-delete", "-exec", "-execdir", "-ok", "-okdir"]);
+const FIND_ACTIONS = new Set(["-delete"]);
 
 const GREP_VALUE_OPTS = new Set([
 	"-e",
@@ -1372,8 +1387,6 @@ const GREP_VALUE_OPTS = new Set([
 	"--include",
 	"--label",
 	"--binary-files",
-	"--color",
-	"--colour",
 ]);
 
 /**
@@ -1386,12 +1399,9 @@ export function slowSearchCommand(
 	cwd: string,
 	home = homedir(),
 ): { kind: "find" | "grep"; target: string } | undefined {
-	const steps = shellSteps(command);
-	const raw = rawSteps(command);
 	let dir = cwd;
 
-	for (let s = 0; s < steps.length; s++) {
-		const rawStep = raw[s] ?? "";
+	for (const rawStep of rawSteps(command)) {
 		const tokens = unwrapCommand(tokenizeStep(rawStep));
 
 		if (tokens.length === 0) continue;

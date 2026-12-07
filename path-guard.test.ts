@@ -869,6 +869,8 @@ describe("bash: broad find and recursive grep", () => {
 			"find / -name path-guard.ts",
 			"cd ~ && find . -name '*.md'",
 			"find . -name '*.ts'",
+			"find . -type f -exec grep foo {} +",
+			"timeout 60 find / -name foo",
 			"LC_ALL=C find ~/src -name '*.py'",
 		]) {
 			const { call } = load();
@@ -924,6 +926,7 @@ describe("bash: broad find and recursive grep", () => {
 			"rg foo ~/src",
 			"grep -rn --exclude-dir=.git foo src/sub",
 			"grep -r foo README.md",
+			"grep -r --color foo README.md",
 			"grep -e -r README.md",
 			'echo "find ~ -name foo"',
 			"agent-note papercut 'grep -rn foo .'",
