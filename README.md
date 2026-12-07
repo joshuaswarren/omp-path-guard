@@ -90,6 +90,14 @@ These calls are refused before they run:
   `git diff --cached --check` reports leftover conflict markers, or while the
   work tree has them and the command runs `git add` or `commit -a` first. It is
   refused once and names the files.
+- **broad find / recursive grep**: a `bash` `find` over a broad root (`/`,
+  `/home`, `/Users`, `~`, `~/src`, `~/scratch`, `~/worktrees`, `/var`, `/usr`,
+  `/opt`, `/srv`, or a git repository root without `-maxdepth <= 2`), or a
+  recursive `grep -r`/`-R` over a broad root or un-excluded directory, is
+  refused once and redirects to `fd`, `rg`, `plocate`, or the built-in search
+  tools. Bounded `-maxdepth <= 2`, narrow subdirectories, `git grep`, `rg`,
+  single-file `grep`, quoted text, heredocs, comments, and remote `ssh`
+  commands run unchanged; repeating the exact command runs it.
 
 Every handler fails open. An internal error never blocks or changes a call.
 
