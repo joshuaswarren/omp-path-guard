@@ -1129,7 +1129,8 @@ const PROC_MATCH = /\bp(?:grep|kill)\s+(?:-\w+\s+)*-[a-zA-Z]*f[a-zA-Z]*\s+(?:-\w
 /**
  * The pattern of a `pgrep -f`/`pkill -f` inside a quoted ssh or `bash -c` script: that shell's own command
  * line holds the pattern, so the match finds itself (a waiter loops forever; a kill takes its own ssh).
- * A bracketed pattern ('[b]uild') cannot match its own text and passes.
+ * A bracketed pattern ('[b]uild') cannot match its own text and passes, unless the script also holds the
+ * unbracketed target (`pkill -f '[b]uild.py'; build.py &`): the pattern is a regex, so test it on the script.
  */
 export function selfMatchingPattern(command: string): string | undefined {
 	const runs = shellRuns(command);
@@ -1140,10 +1141,18 @@ export function selfMatchingPattern(command: string): string | undefined {
 		if (runs[i].code || !before.code || !/(?:\bssh\b[^;&|\n]*|\b(?:ba)?sh\s+-c\s*)$/.test(before.text)) continue;
 		const pattern = PROC_MATCH.exec(runs[i].text)?.[1]?.replace(/^(["'])(.*)\1$/, "$2");
 
-		if (pattern && !pattern.includes("[")) return pattern;
+		if (pattern && (!pattern.includes("[") || regexMatches(pattern, runs[i].text))) return pattern;
 	}
 
 	return undefined;
+}
+
+function regexMatches(pattern: string, text: string): boolean {
+	try {
+		return new RegExp(pattern).test(text);
+	} catch {
+		return false;
+	}
 }
 
 /** An abbreviated SHA passed as `head_sha=`: the Actions runs API matches only the full 40-char SHA and returns an empty list. */
@@ -1795,7 +1804,9 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 
 			return {
 				block: true,
-				reason: `[path-guard] pgrep/pkill -f '${selfMatch}' runs inside a quoted ssh or bash -c script, and that shell's own command line contains '${selfMatch}', so it matches itself: a wait loop never ends and a kill takes its own shell. Bracket one character ('[${selfMatch[0]}]${selfMatch.slice(1)}') so the pattern cannot match its own text, or repeat this command if you mean it.`,
+				reason: selfMatch.includes("[")
+					? `[path-guard] pgrep/pkill -f '${selfMatch}' runs inside a quoted ssh or bash -c script that also contains the unbracketed target, so the pattern still matches that shell's own command line: a kill takes its own shell. Run the kill and the launch in separate ssh calls, or repeat this command if you mean it.`
+					: `[path-guard] pgrep/pkill -f '${selfMatch}' runs inside a quoted ssh or bash -c script, and that shell's own command line contains '${selfMatch}', so it matches itself: a wait loop never ends and a kill takes its own shell. Bracket one character ('[${selfMatch[0]}]${selfMatch.slice(1)}') so the pattern cannot match its own text, or repeat this command if you mean it.`,
 			};
 		}
 
