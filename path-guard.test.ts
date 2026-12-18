@@ -633,6 +633,18 @@ describe("bash: pgrep -f that matches its own shell", () => {
 	});
 });
 
+describe("bash: abbreviated head_sha on the Actions runs API", () => {
+	test("a short head_sha is refused once; a full SHA runs unchanged", () => {
+		const { call } = load();
+		const command = "gh api 'repos/o/r/actions/runs?head_sha=23968f0332'";
+		const held = call("bash", { command, cwd: code });
+		expect(held && "reason" in held ? held.reason : "").toContain("head_sha=23968f0332 is abbreviated");
+		expect(call("bash", { command, cwd: code })).toBeUndefined();
+		const full = "gh api 'repos/o/r/actions/runs?head_sha=" + "a".repeat(40) + "'";
+		expect(call("bash", { command: full, cwd: code })).toBeUndefined();
+	});
+});
+
 describe("bash: gh polling loop on the shared identity", () => {
 	test("a while/until loop that calls gh with a sleep under 300 s is refused once", () => {
 		const { call } = load();

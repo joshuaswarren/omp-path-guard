@@ -1155,6 +1155,11 @@ function regexMatches(pattern: string, text: string): boolean {
 	}
 }
 
+/** An abbreviated SHA passed as `head_sha=`: the Actions runs API matches only the full 40-char SHA and returns an empty list. */
+export function shortHeadSha(command: string): string | undefined {
+	return /\bgh\s+api\b[^;&|\n]*[?&]head_sha=([0-9a-f]{4,39})(?![0-9a-f])/i.exec(command)?.[1];
+}
+
 const GH_CALL = /(?:^|[\s;&|(`$])gh\s+(?:api|pr|run|issue|repo|search|release|workflow)\b/;
 const POLL_FLOOR_S = 300;
 
@@ -1816,6 +1821,17 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 					slowSearch.kind === "find"
 						? `[path-guard] broad 'find ${slowSearch.target}' walks unignored trees (.git, node_modules, target) slowly and drives host I/O. Use 'fd' (git-aware, fast), 'plocate <name>' (instant indexed lookup), or the built-in glob/fffind tools instead, add '-maxdepth 2' / narrow the path, or repeat this exact command if you need find.`
 						: `[path-guard] recursive grep over '${slowSearch.target}' scans unignored trees (.git, node_modules, build artifacts) slowly. Use 'rg' (ripgrep, git-aware and much faster) or the built-in grep/ffgrep tools instead, narrow the path with '--exclude-dir', or repeat this exact command if you need grep.`,
+			};
+		}
+
+		const shortSha = refusedChains.has(command) ? undefined : shortHeadSha(command);
+
+		if (shortSha) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] head_sha=${shortSha} is abbreviated. The Actions runs API matches only the full 40-char SHA, so it returns an empty workflow_runs list and a watcher never fires. Use the full SHA (gh pr view <n> --json headRefOid -q .headRefOid, or git rev-parse ${shortSha}), or repeat this command if you mean it.`,
 			};
 		}
 
