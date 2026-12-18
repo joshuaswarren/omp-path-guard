@@ -614,6 +614,8 @@ describe("bash: pgrep -f that matches its own shell", () => {
 		expect(dashed && "reason" in dashed ? dashed.reason : "").toContain("'[b]uild-aurora-trial.sh'");
 		const quoted = call("bash", { command: `ssh lab 'pgrep -f "bash build.sh"'`, cwd: code });
 		expect(quoted && "reason" in quoted ? quoted.reason : "").toContain("'[b]ash build.sh'");
+		const launch = call("bash", { command: `ssh lab 'pkill -f "[b]uild_q4u6.py teach"; nohup python3 build_q4u6.py teach --workers 4 &'`, cwd: code });
+		expect(launch && "reason" in launch ? launch.reason : "").toContain("separate ssh calls");
 	});
 
 	test("a bracketed pattern, a local pgrep, pgrep without -f, and other quoted text run unchanged", () => {
