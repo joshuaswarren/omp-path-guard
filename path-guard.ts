@@ -118,6 +118,14 @@ const GH_NOT_FOUND = /Not Found|HTTP 404|Could not resolve to a Repository|Repos
 const REMOTE_COMMAND = /(?:^|[\s;&|(])(?:ssh|scp|rsync|sftp)(?:\s|$)/;
 const MAX_HOME_EDITS = 2;
 const GRAPHQL_LIMIT = /GraphQL: API rate limit (?:already )?exceeded/i;
+const REST_LIMIT = /API rate limit exceeded|secondary rate limit|HTTP 403[^\n]*rate limit/i;
+
+// Any gh call backed by REST: `gh api` except graphql, run, pr checks, release.
+const GH_REST = /\bgh\s+api\b(?!(?:\\\n|[^;&|\n])*\bgraphql\b)|\bgh\s+(?:run|release)\b|\bgh\s+pr\s+checks\b/;
+
+/** The runnable segments of this command that reach GitHub REST through gh. */
+const ghRestRuns = (command: string) =>
+	shellRuns(command).flatMap(r => (r.code ? [r.text] : [])).filter(r => GH_REST.test(r));
 
 // One gh pr command: its subcommand, then its arguments up to the next shell separator.
 const GH_PR = /\bgh\s+pr\s+(checks|view|list|status|merge)\b([^;&|\n]*)/;
@@ -128,6 +136,7 @@ const MERGE_REBASE = /(?:^|\s)(?:--rebase|-r)(?=\s|$)/;
 
 // GitHub refills the GraphQL budget hourly; inside this window a gh pr retry fails the same way.
 const GRAPHQL_HOLD_MS = 10 * 60_000;
+const REST_HOLD_MS = 10 * 60_000;
 
 // A judge that missed the 20 s find budget once in a session missed it on most later calls (65% of finds timed out, Nov 2026).
 const FIND_HOLD_MS = 10 * 60_000;
@@ -1715,6 +1724,8 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 
 	/** When this session's GraphQL refusal is recent, the gh pr call it would retry. */
 	let graphqlSpentAt = Number.NEGATIVE_INFINITY;
+	/** When this session's REST refusal is recent, the gh REST call it would retry. */
+	let restSpentAt = Number.NEGATIVE_INFINITY;
 	/** When this session's last find timed out before its judge verified a hit. */
 	let findTimedOutAt = Number.NEGATIVE_INFINITY;
 	/** Finds already refused once; the same find asked again runs, so the agent can still reach the judge. */
@@ -1841,6 +1852,16 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			return {
 				block: true,
 				reason: `[path-guard] GitHub refused GraphQL in this session ${Math.round((Date.now() - graphqlSpentAt) / 60_000)} min ago, and gh pr uses GraphQL, so this call would fail the same way. REST has its own budget: ${rest}. Check the GraphQL budget with: gh api rate_limit --jq .resources.graphql`,
+			};
+		}
+
+		// REST has its own shared budget; one refusal means every gh REST retry fails the same way.
+		if (!refusedChains.has(command) && Date.now() - restSpentAt < REST_HOLD_MS && ghRestRuns(command).length > 0) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] GitHub refused a REST call in this session ${Math.round((Date.now() - restSpentAt) / 60_000)} min ago, so this gh REST call would fail the same way. gh api rate_limit can still show budget while REST refuses; read the real reset with: gh api -i <same endpoint> 2>&1 | grep -i x-ratelimit. Use output you already captured instead of retrying, or repeat this command if you mean it.`,
 			};
 		}
 
@@ -2061,6 +2082,14 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 				typos.push(
 					`[path-guard] GitHub's GraphQL budget is spent; it refills hourly, and gh pr commands use it, so a retry fails the same way. REST has its own budget${rest ? `: ${rest}` : " (gh api repos/{owner}/{repo}/...)"}.`,
 				);
+			} else if (
+				event.isError &&
+				parsed.success &&
+				!/GraphQL:|\/graphql\b/i.test(text) &&
+				ghRestRuns(parsed.data.command ?? "").length > 0 &&
+				REST_LIMIT.test(text)
+			) {
+				restSpentAt = Date.now();
 			}
 
 			if (!event.isError) return typos;
