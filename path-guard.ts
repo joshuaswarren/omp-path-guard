@@ -1843,6 +1843,7 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 		const runs = shellRuns(command).flatMap(r => (r.code ? [r.text] : []));
 		const held = Date.now() - graphqlSpentAt < GRAPHQL_HOLD_MS && GH_PR.test(runs.join(" "));
 		const rest = held ? restFallback(command) : undefined;
+		const restRuns = runs.some(r => GH_REST.test(r));
 
 		if (rest) {
 			return {
@@ -1852,7 +1853,7 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 		}
 
 		// REST has its own shared budget; one refusal means every gh REST retry fails the same way.
-		if (!refusedChains.has(command) && Date.now() - restSpentAt < REST_HOLD_MS && GH_REST.test(runs.join(" "))) {
+		if (!refusedChains.has(command) && Date.now() - restSpentAt < REST_HOLD_MS && restRuns) {
 			refusedChains.add(command);
 
 			return {
@@ -2078,7 +2079,7 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 				typos.push(
 					`[path-guard] GitHub's GraphQL budget is spent; it refills hourly, and gh pr commands use it, so a retry fails the same way. REST has its own budget${rest ? `: ${rest}` : " (gh api repos/{owner}/{repo}/...)"}.`,
 				);
-			} else if (parsed.success && GH_REST.test(parsed.data.command ?? "") && REST_LIMIT.test(text)) {
+			} else if (event.isError && parsed.success && GH_REST.test(parsed.data.command ?? "") && REST_LIMIT.test(text)) {
 				restSpentAt = Date.now();
 			}
 

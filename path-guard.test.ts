@@ -478,6 +478,7 @@ describe("bash: GitHub REST budget spent", () => {
 		const { call, result } = load();
 		result("bash", { command: 'rg "secondary rate limit" docs/' }, "docs/quota.md:1: secondary rate limit", true);
 		result("bash", { command: "gh api graphql -f query='{viewer{login}}'" }, "gh: API rate limit exceeded for user ID 816217.", true);
+		result("bash", { command: "gh run view --log 1" }, "2026-12-25 curl: (403) API rate limit exceeded for user ID 816217", false);
 		expect(call("bash", { command: "gh api repos/org/repo/pulls/1" })).toBeUndefined();
 	});
 });
