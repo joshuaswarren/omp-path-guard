@@ -121,7 +121,11 @@ const GRAPHQL_LIMIT = /GraphQL: API rate limit (?:already )?exceeded/i;
 const REST_LIMIT = /API rate limit exceeded|secondary rate limit|HTTP 403[^\n]*rate limit/i;
 
 // Any gh call backed by REST: `gh api` except graphql, run, pr checks, release.
-const GH_REST = /\bgh\s+api\b(?![^;&|\n]*\bgraphql\b)|\bgh\s+(?:run|release)\b|\bgh\s+pr\s+checks\b/;
+const GH_REST = /\bgh\s+api\b(?!(?:\\\n|[^;&|\n])*\bgraphql\b)|\bgh\s+(?:run|release)\b|\bgh\s+pr\s+checks\b/;
+
+/** The runnable segments of this command that reach GitHub REST through gh. */
+const ghRestRuns = (command: string) =>
+	shellRuns(command).flatMap(r => (r.code ? [r.text] : [])).filter(r => GH_REST.test(r));
 
 // One gh pr command: its subcommand, then its arguments up to the next shell separator.
 const GH_PR = /\bgh\s+pr\s+(checks|view|list|status|merge)\b([^;&|\n]*)/;
@@ -1843,7 +1847,6 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 		const runs = shellRuns(command).flatMap(r => (r.code ? [r.text] : []));
 		const held = Date.now() - graphqlSpentAt < GRAPHQL_HOLD_MS && GH_PR.test(runs.join(" "));
 		const rest = held ? restFallback(command) : undefined;
-		const restRuns = runs.some(r => GH_REST.test(r));
 
 		if (rest) {
 			return {
@@ -1853,7 +1856,7 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 		}
 
 		// REST has its own shared budget; one refusal means every gh REST retry fails the same way.
-		if (!refusedChains.has(command) && Date.now() - restSpentAt < REST_HOLD_MS && restRuns) {
+		if (!refusedChains.has(command) && Date.now() - restSpentAt < REST_HOLD_MS && ghRestRuns(command).length > 0) {
 			refusedChains.add(command);
 
 			return {
@@ -2079,7 +2082,13 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 				typos.push(
 					`[path-guard] GitHub's GraphQL budget is spent; it refills hourly, and gh pr commands use it, so a retry fails the same way. REST has its own budget${rest ? `: ${rest}` : " (gh api repos/{owner}/{repo}/...)"}.`,
 				);
-			} else if (event.isError && parsed.success && GH_REST.test(parsed.data.command ?? "") && REST_LIMIT.test(text)) {
+			} else if (
+				event.isError &&
+				parsed.success &&
+				!/GraphQL:|\/graphql\b/i.test(text) &&
+				ghRestRuns(parsed.data.command ?? "").length > 0 &&
+				REST_LIMIT.test(text)
+			) {
 				restSpentAt = Date.now();
 			}
 
