@@ -463,13 +463,21 @@ describe("bash: GitHub REST budget spent", () => {
 		const { call, result } = load();
 		result("bash", { command: "gh run list" }, "gh: You have exceeded a secondary rate limit", true);
 		expect(call("bash", { command: "gh api graphql -f query='{viewer{login}}'" })).toBeUndefined();
+		expect(call("bash", { command: "gh api --paginate graphql -f query='{viewer{login}}'" })).toBeUndefined();
 		expect(call("bash", { command: "gh pr view 5031" })).toBeUndefined();
 		expect(call("bash", { command: "git status" })).toBeUndefined();
 	});
 
 	test("a GraphQL refusal does not start the REST hold", () => {
 		const { call, result } = load();
-		result("bash", { command: "gh pr view 1" }, "GraphQL: API rate limit already exceeded for user ID 816217.", true);
+		result("bash", { command: "gh pr view 1" }, "GraphQL: API rate limit exceeded for user ID 816217.", true);
+		expect(call("bash", { command: "gh api repos/org/repo/pulls/1" })).toBeUndefined();
+	});
+
+	test("rate-limit text from a non-gh command or a graphql call never starts the REST hold", () => {
+		const { call, result } = load();
+		result("bash", { command: 'rg "secondary rate limit" docs/' }, "docs/quota.md:1: secondary rate limit", true);
+		result("bash", { command: "gh api graphql -f query='{viewer{login}}'" }, "gh: API rate limit exceeded for user ID 816217.", true);
 		expect(call("bash", { command: "gh api repos/org/repo/pulls/1" })).toBeUndefined();
 	});
 });

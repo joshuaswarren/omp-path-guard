@@ -121,7 +121,7 @@ const GRAPHQL_LIMIT = /GraphQL: API rate limit (?:already )?exceeded/i;
 const REST_LIMIT = /API rate limit exceeded|secondary rate limit|HTTP 403[^\n]*rate limit/i;
 
 // Any gh call backed by REST: `gh api` except graphql, run, pr checks, release.
-const GH_REST = /\bgh\s+(?:api\s+(?!\s*graphql)|run\b|pr\s+checks\b|release\b)/;
+const GH_REST = /\bgh\s+api\b(?![^;&|\n]*\bgraphql\b)|\bgh\s+(?:run|release)\b|\bgh\s+pr\s+checks\b/;
 
 // One gh pr command: its subcommand, then its arguments up to the next shell separator.
 const GH_PR = /\bgh\s+pr\s+(checks|view|list|status|merge)\b([^;&|\n]*)/;
@@ -2078,7 +2078,7 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 				typos.push(
 					`[path-guard] GitHub's GraphQL budget is spent; it refills hourly, and gh pr commands use it, so a retry fails the same way. REST has its own budget${rest ? `: ${rest}` : " (gh api repos/{owner}/{repo}/...)"}.`,
 				);
-			} else if (REST_LIMIT.test(text)) {
+			} else if (parsed.success && GH_REST.test(parsed.data.command ?? "") && REST_LIMIT.test(text)) {
 				restSpentAt = Date.now();
 			}
 
