@@ -73,6 +73,9 @@ export interface Resolution {
 }
 
 const PATH_TOOLS = new Set(["read", "grep", "glob", "find"]);
+
+/** lsp actions that address a symbol by line: a stale line only reaches symbol-not-found. */
+const POSITION_ACTIONS = new Set(["definition", "references", "hover", "rename", "type_definition", "implementation", "code_actions"]);
 const MAX_SUGGESTIONS = 6;
 const MAX_TYPO_EDITS = 2;
 const MAX_RECENT = 300;
@@ -158,6 +161,26 @@ export function toAbs(p: string, cwd: string): string {
 	const e = expandHome(p);
 
 	return normalize(isAbsolute(e) ? e : resolve(cwd, e));
+}
+
+/** The unique 1-based line nearest `line` whose text holds `symbol`; undefined when none or the nearest two tie. */
+export function nearestSymbolLine(lines: string[], line: number, symbol: string): number | undefined {
+	let best = Number.POSITIVE_INFINITY;
+	let bestAt = -1;
+	let ties = 0;
+
+	for (const [i, text] of lines.entries()) {
+		if (!text.includes(symbol)) continue;
+		const d = Math.abs(i + 1 - line);
+
+		if (d < best) {
+			best = d;
+			bestAt = i;
+			ties = 1;
+		} else if (d === best) ties++;
+	}
+
+	return ties === 1 ? bestAt + 1 : undefined;
 }
 
 /** A single local path: no internal URL scheme, no `;` path list. */
@@ -1619,6 +1642,8 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 	};
 
 	const PathInput = z.object({ path: z.string() }).passthrough();
+	const LspInput = z.object({ action: z.string().optional(), file: z.string().optional(), line: z.number().optional(), symbol: z.string().optional() }).passthrough();
+
 	const EditInput = z.object({ input: z.string() }).passthrough();
 	const BashInput = z.object({ cwd: z.string().optional(), command: z.string().optional() });
 	const FindInput = z.object({ query: z.string(), grep_keywords: z.array(z.string()).optional(), path: z.string().optional() });
@@ -1658,6 +1683,34 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 		note(event.toolCallId, changes.map(([from, to]) => `[path-guard] '${from}' does not exist; edited '${to}' (its snapshot tag matches).`));
 
 		return { input: { ...parsed.data, input: patch } };
+	};
+
+	/** Absolutize a resolvable relative file, and move a stale line to the unique nearest line holding the symbol. */
+	const onLspCall = (event: ToolEvent, cwd: string): CallOutcome | undefined => {
+		const parsed = LspInput.safeParse(event.input);
+
+		if (!parsed.success || !parsed.data.file || !isLocalPath(parsed.data.file)) return undefined;
+		const { action, file, line, symbol } = parsed.data;
+		const abs = toAbs(file, cwd);
+		const lines = existsSync(abs) && statSync(abs).isFile() ? readFileSync(abs, "utf8").split(/\r?\n/) : undefined;
+		const input = { ...parsed.data };
+
+		if (lines && file !== abs) input.file = abs;
+
+		if (
+			lines &&
+			POSITION_ACTIONS.has(action ?? "") &&
+			line !== undefined &&
+			symbol !== undefined &&
+			!/#\d+$/.test(symbol) &&
+			!lines[line - 1]?.includes(symbol)
+		) {
+			const at = nearestSymbolLine(lines, line, symbol);
+
+			if (at !== undefined) input.line = at;
+		}
+
+		return input.file !== file || input.line !== line ? { input } : undefined;
 	};
 
 	/** When this session's GraphQL refusal is recent, the gh pr call it would retry. */
@@ -1935,6 +1988,8 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			if (event.toolName === "bash") return onBashCall(event, ctx.cwd);
 
 			if (event.toolName === "edit") return onEditCall(event, ctx.cwd);
+
+			if (event.toolName === "lsp") return onLspCall(event, ctx.cwd);
 
 			if (event.toolName === "find") {
 				const held = onFindCall(event, ctx.cwd);

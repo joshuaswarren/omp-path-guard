@@ -24,6 +24,12 @@ is provable:
   repository.
 - **typo**: one misspelled directory name is the only way the rest of the path
   exists.
+- **lsp**: a position-based action (`definition`, `references`, `hover`,
+  `rename`, `type_definition`, `implementation`, `code_actions`) whose `line`
+  does not hold its `symbol` is rewritten to the unique nearest line that
+  does; a distance tie leaves the call alone. A relative `file` that resolves
+  is made absolute. A `#N` symbol, a missing `line` or `symbol`, or a file
+  that does not resolve is left alone.
 
 The tool result then starts with one line that names the path it used.
 

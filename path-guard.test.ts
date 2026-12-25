@@ -1062,3 +1062,77 @@ describe("leaves real paths alone and fails open", () => {
 		expect(result("read", { path: ["x"] }, "Path 'x' not found", true)).toBeUndefined();
 	});
 });
+
+describe("lsp: stale line", () => {
+	const SRC = [
+		"const a = 1;",
+		"function doWork() {}",
+		"const b = 2;",
+		"const c = 3;",
+		"const d = 4;",
+		"function doWork() {}",
+		"const e = 5;",
+		"",
+	].join("\n");
+
+	const REL = "src/lsp-fixture.ts";
+
+	const src = () => put(join(code, REL), SRC);
+
+	test("a stale line is moved to the unique nearest line that holds the symbol", () => {
+		src();
+		const { call } = load();
+		const file = join(code, REL);
+		expect(call("lsp", { action: "definition", file: REL, line: 5, symbol: "doWork" })).toEqual({
+			input: { action: "definition", file, line: 6, symbol: "doWork" },
+		});
+		expect(call("lsp", { action: "hover", file, line: 1, symbol: "doWork" })).toEqual({
+			input: { action: "hover", file, line: 2, symbol: "doWork" },
+		});
+	});
+
+	test("a line past the end of the file still finds the symbol", () => {
+		src();
+		const { call } = load();
+		const file = join(code, REL);
+		expect(call("lsp", { action: "definition", file, line: 999, symbol: "doWork" })).toEqual({
+			input: { action: "definition", file, line: 6, symbol: "doWork" },
+		});
+	});
+
+	test("a tie between two equally near lines leaves the call unchanged", () => {
+		src();
+		const { call } = load();
+		const file = join(code, REL);
+		expect(call("lsp", { action: "definition", file, line: 4, symbol: "doWork" })).toBeUndefined();
+	});
+
+	test("a line that already holds the symbol, a #N symbol, or a missing field is left alone", () => {
+		src();
+		const { call } = load();
+		const file = join(code, REL);
+		expect(call("lsp", { action: "hover", file, line: 2, symbol: "doWork" })).toBeUndefined();
+		expect(call("lsp", { action: "references", file, line: 4, symbol: "doWork#2" })).toBeUndefined();
+		expect(call("lsp", { action: "hover", file, line: 4 })).toBeUndefined();
+		expect(call("lsp", { action: "hover", file, symbol: "doWork" })).toBeUndefined();
+		expect(call("lsp", { action: "hover", line: 4, symbol: "doWork" })).toBeUndefined();
+	});
+
+	test("a relative file is made absolute, and a non-position action only gets that", () => {
+		src();
+		const { call } = load();
+		const file = join(code, REL);
+		expect(call("lsp", { action: "hover", file: REL, line: 2, symbol: "doWork" })).toEqual({
+			input: { action: "hover", file, line: 2, symbol: "doWork" },
+		});
+		expect(call("lsp", { action: "diagnostics", file: REL, line: 4, symbol: "doWork" })).toEqual({
+			input: { action: "diagnostics", file, line: 4, symbol: "doWork" },
+		});
+	});
+
+	test("a file that does not exist is left alone", () => {
+		const { call } = load();
+		expect(call("lsp", { action: "definition", file: "src/nope.ts", line: 2, symbol: "doWork" })).toBeUndefined();
+		expect(call("lsp", { action: "definition", file: 42, line: 2, symbol: "doWork" })).toBeUndefined();
+	});
+});
