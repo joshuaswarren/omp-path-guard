@@ -63,8 +63,8 @@ Five related dead ends get a hint in the failed result:
 - **herdr agent list**: when a `bash` command runs `herdr agents` (unknown
   command), `herdr agent list --json` (no such flag), or pipes
   `herdr agent list` into a `jq` filter that fails on the JSON root, the result
-  gives the real shape: `.result.agents[]`, with `pane_id`, `name`,
-  `agent_status` and `cwd`.
+  gives the real shape: `.result.agents[]`, with `pane_id`, `name`, `agent`
+  (a plain string), `agent_status`, `cwd` and `session`.
 
 These calls are refused before they run:
 
@@ -98,6 +98,20 @@ These calls are refused before they run:
   tools. Bounded `-maxdepth <= 2`, narrow subdirectories, `git grep`, `rg`,
   single-file `grep`, quoted text, heredocs, comments, and remote `ssh`
   commands run unchanged; repeating the exact command runs it.
+
+- **herdr flags**: a `bash` command runs `herdr agent list --json` (or `-j`), or
+  pipes `herdr pane read` into `jq`. `herdr agent list` already prints JSON
+  (`.result.agents[]`), and `herdr pane read` prints plain text, so both calls
+  fail on their own format guess. The refusal carries the real shape. Repeating
+  the exact command runs it.
+- **abbreviated SHA path**: a `bash` `gh api` command carries an abbreviated
+  SHA (4 to 39 hex characters) in a `commits/` or `statuses/` path segment
+  (`commits/<sha>/check-runs`, `statuses/<sha>`), or a `read` targets
+  `git://commit/<sha>` or `git://show/<sha>:<path>` with an abbreviated SHA.
+  The API and the internal git tool resolve only the full 40-character SHA.
+  The refusal says to resolve it first (`git rev-parse <sha>`, or the API's
+  `.head.sha`). A full 40-character SHA, a ref name, and a repeat of the exact
+  command run unchanged.
 
 Every handler fails open. An internal error never blocks or changes a call.
 
