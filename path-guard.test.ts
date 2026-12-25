@@ -440,6 +440,40 @@ describe("bash: herdr agent list shape", () => {
 	});
 });
 
+describe("bash: GitHub REST budget spent", () => {
+	const refusal = "gh: HTTP 403: API rate limit exceeded for user ID 816217. https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting";
+
+	test("after a REST refusal, gh REST calls are refused once with the reset hint; a repeat runs", () => {
+		const { call, result } = load();
+		result("bash", { command: "gh run view 12345" }, refusal, true);
+		const held = call("bash", { command: "gh run view 12346" });
+		expect(held).toMatchObject({ block: true });
+		const reason = held && "reason" in held ? held.reason : "";
+		expect(reason).toContain("0 min ago");
+		expect(reason).toContain("gh api rate_limit");
+		expect(reason).toContain("gh api -i <same endpoint> 2>&1 | grep -i x-ratelimit");
+		expect(reason).toContain("already captured");
+		expect(call("bash", { command: "gh run view 12346" })).toBeUndefined();
+		expect(call("bash", { command: "gh api repos/org/repo/pulls/1" })).toMatchObject({ block: true });
+		expect(call("bash", { command: "gh pr checks 12" })).toMatchObject({ block: true });
+		expect(call("bash", { command: "gh release list" })).toMatchObject({ block: true });
+	});
+
+	test("a REST refusal does not hold GraphQL-only calls, other gh subcommands, or unrelated commands", () => {
+		const { call, result } = load();
+		result("bash", { command: "gh run list" }, "gh: You have exceeded a secondary rate limit", true);
+		expect(call("bash", { command: "gh api graphql -f query='{viewer{login}}'" })).toBeUndefined();
+		expect(call("bash", { command: "gh pr view 5031" })).toBeUndefined();
+		expect(call("bash", { command: "git status" })).toBeUndefined();
+	});
+
+	test("a GraphQL refusal does not start the REST hold", () => {
+		const { call, result } = load();
+		result("bash", { command: "gh pr view 1" }, "GraphQL: API rate limit already exceeded for user ID 816217.", true);
+		expect(call("bash", { command: "gh api repos/org/repo/pulls/1" })).toBeUndefined();
+	});
+});
+
 describe("bash: herdr agent list --json and pane read piped into jq (pre-call)", () => {
 	test("a --json or -j list is refused once with the real shape; the same command again runs", () => {
 		const { call } = load();
