@@ -455,16 +455,24 @@ describe("bash: herdr agent list --json and pane read piped into jq (pre-call)",
 		expect(call("bash", { command: "herdr agent list", cwd: code })).toBeUndefined();
 	});
 
-	test("`herdr pane read` piped into jq is refused once; the plain read runs", () => {
-		const { call } = load();
-		const command = "herdr pane read w76:p1 --lines 40 | jq -r '.lines[]'";
-		const held = call("bash", { command, cwd: code });
-		const reason = held && "reason" in held ? held.reason : "";
-		expect(reason).toContain("plain text");
-		expect(call("bash", { command, cwd: code })).toBeUndefined();
-		expect(call("bash", { command: "herdr pane read w76:p1 --lines 40", cwd: code })).toBeUndefined();
+		test("`herdr pane read` piped into jq is refused once; the plain read runs", () => {
+			const { call } = load();
+			const command = "herdr pane read w76:p1 --lines 40 | jq -r '.lines[]'";
+			const held = call("bash", { command, cwd: code });
+			const reason = held && "reason" in held ? held.reason : "";
+			expect(reason).toContain("plain text");
+			expect(call("bash", { command, cwd: code })).toBeUndefined();
+			expect(call("bash", { command: "herdr pane read w76:p1 --lines 40", cwd: code })).toBeUndefined();
+		});
+
+		test("a jq pipe behind a filter stage is refused too; jq on another command's output runs", () => {
+			const { call } = load();
+			const chained = "herdr pane read w76:p1 --lines 40 | grep -v '^$' | jq -r '.lines[]'";
+			expect(call("bash", { command: chained, cwd: code })).toMatchObject({ block: true });
+			expect(call("bash", { command: "cat x.json | jq '.result.agents[]'", cwd: code })).toBeUndefined();
+			expect(call("bash", { command: "herdr pane read x > /tmp/o; jq . /tmp/o", cwd: code })).toBeUndefined();
+		});
 	});
-});
 
 describe("bash: pop after a stash that saved nothing", () => {
 	let stashed: string;
@@ -686,6 +694,9 @@ describe("bash: abbreviated SHA in gh api commit and status paths", () => {
 		expect(call("bash", { command: full, cwd: code })).toBeUndefined();
 		expect(call("bash", { command: "gh api repos/o/r/commits/main/check-runs", cwd: code })).toBeUndefined();
 		expect(call("bash", { command: "gh api repos/o/r/contents/docs", cwd: code })).toBeUndefined();
+		expect(
+			call("bash", { command: 'gh api repos/o/r/issues/1/comments -f body="see https://github.com/o/r/commits/23968f0332ab"', cwd: code }),
+		).toBeUndefined();
 	});
 });
 

@@ -687,7 +687,7 @@ export function herdrHold(command: string): string | undefined {
 	if (/\bherdr\s+agent\s+list\b[^;&|\n]*\s(?:--json|-j)(?![\w-])/.test(command))
 		return `--json (or -j) is not a herdr agent list flag. ${HERDR_LIST_FORMAT} Drop the flag and filter the JSON, or repeat this command if you mean it.`;
 
-	if (/\bherdr\s+pane\s+read\b[^;&|\n]*\|\s*jq\b/.test(command))
+	if (/\bherdr\s+pane\s+read\b[^;&|\n]*(?:\|[^;&|\n]*)*\|\s*jq\b/.test(command))
 		return "`herdr pane read` emits plain text, not JSON: a jq pipe only fails with a parse error. Read the text directly, or repeat this command if you mean it.";
 
 	return undefined;
@@ -1171,9 +1171,9 @@ export function shortHeadSha(command: string): string | undefined {
 	return /\bgh\s+api\b[^;&|\n]*[?&]head_sha=([0-9a-f]{4,39})(?![0-9a-f])/i.exec(command)?.[1];
 }
 
-/** An abbreviated SHA in a gh api commits/ or statuses/ path segment: the API resolves only the full 40-char SHA and 422s on a prefix. */
+/** An abbreviated SHA in a gh api commits/ or statuses/ path segment: the API resolves only the full 40-char SHA and 422s on a prefix. The window stops at the first =, so a SHA in a field value or URL quoted into one is not a path. */
 export function shortApiSha(command: string): string | undefined {
-	return /\bgh\s+api\b[^;&|\n]*\/(?:commits|statuses)\/([0-9a-f]{4,39})(?![0-9a-f])/i.exec(command)?.[1];
+	return /\bgh\s+api\b[^;&|\n=]*\/(?:commits|statuses)\/([0-9a-f]{4,39})(?![0-9a-f])/i.exec(command)?.[1];
 }
 
 /** An abbreviated SHA in a git://commit/ or git://show/ read path: the internal git tool resolves only the full 40-char SHA. */
