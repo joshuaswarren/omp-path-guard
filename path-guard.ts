@@ -132,7 +132,7 @@ const HERDR_LIST = /\bherdr\s+agent\s+list\b/;
 const JQ_ROOT_ERROR = /jq: error \(at <stdin>:\d+\): Cannot (?:index|iterate over)/;
 
 const HERDR_LIST_FORMAT =
-	'`herdr agent list` already prints JSON, wrapped as {"id": "cli:agent:list", "result": {"agents": [...]}}. Filter with `.result.agents[]`; each agent has pane_id, name, agent_status and cwd.';
+	'`herdr agent list` already prints JSON, wrapped as {"id": "cli:agent:list", "result": {"agents": [...]}}. Filter with `.result.agents[]`; each agent has pane_id, name, agent (a plain string), agent_status, cwd and session.';
 
 const FULL_SHA = /(?<![0-9a-fA-F])[0-9a-f]{40}(?![0-9a-fA-F])/g;
 
@@ -682,6 +682,17 @@ export function herdrHints(command: string, text: string): string[] {
 	return guessed ? [`[path-guard] ${HERDR_LIST_FORMAT}`] : [];
 }
 
+/** A herdr command that guesses a flag or a format before it runs: `agent list --json` (it already prints JSON) and `pane read` piped into jq (plain text). */
+export function herdrHold(command: string): string | undefined {
+	if (/\bherdr\s+agent\s+list\b[^;&|\n]*\s(?:--json|-j)(?![\w-])/.test(command))
+		return `--json (or -j) is not a herdr agent list flag. ${HERDR_LIST_FORMAT} Drop the flag and filter the JSON, or repeat this command if you mean it.`;
+
+	if (/\bherdr\s+pane\s+read\b[^;&|\n]*(?:\|[^;&|\n]*)*\|\s*jq\b/.test(command))
+		return "`herdr pane read` emits plain text, not JSON: a jq pipe only fails with a parse error. Read the text directly, or repeat this command if you mean it.";
+
+	return undefined;
+}
+
 /** Objects that git's error lines name but this clone does not hold: the clone may lag its remote. */
 export function missingCommitHints(command: string, text: string, cwd: string): string[] {
 	// Only git's own errors name its objects. -C, --git-dir, --work-tree, GIT_DIR, any cd or pushd, and a
@@ -1158,6 +1169,16 @@ function regexMatches(pattern: string, text: string): boolean {
 /** An abbreviated SHA passed as `head_sha=`: the Actions runs API matches only the full 40-char SHA and returns an empty list. */
 export function shortHeadSha(command: string): string | undefined {
 	return /\bgh\s+api\b[^;&|\n]*[?&]head_sha=([0-9a-f]{4,39})(?![0-9a-f])/i.exec(command)?.[1];
+}
+
+/** An abbreviated SHA in a gh api commits/ or statuses/ path segment: the API resolves only the full 40-char SHA and 422s on a prefix. The window stops at the first =, so a SHA in a field value or URL quoted into one is not a path. */
+export function shortApiSha(command: string): string | undefined {
+	return /\bgh\s+api\b[^;&|\n=]*\/(?:commits|statuses)\/([0-9a-f]{4,39})(?![0-9a-f])/i.exec(command)?.[1];
+}
+
+/** An abbreviated SHA in a git://commit/ or git://show/ read path: the internal git tool resolves only the full 40-char SHA. */
+export function shortGitRead(path: string): string | undefined {
+	return /^git:\/\/(?:commit|show)\/([0-9a-f]{4,39})(?![0-9a-f])/i.exec(path.trim())?.[1];
 }
 
 const GH_CALL = /(?:^|[\s;&|(`$])gh\s+(?:api|pr|run|issue|repo|search|release|workflow)\b/;
@@ -1656,6 +1677,8 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 	const seenShas = new Set<string>();
 	/** Unseen SHAs already refused once; a command that repeats one runs. */
 	const refusedShas = new Set<string>();
+	/** git:// read paths refused once for an abbreviated SHA; the same path asked again runs. */
+	const refusedGitReads = new Set<string>();
 
 	/**
 	 * Why a bare pop in `command` would apply a stash this work did not save: the stash before it saves
@@ -1706,6 +1729,22 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 		}
 
 		return undefined;
+	};
+
+	/** Refuse a git://commit or git://show read that carries an abbreviated SHA, once per path. */
+	const onGitReadCall = (event: ToolEvent): CallOutcome | undefined => {
+		const parsed = PathInput.safeParse(event.input);
+
+		if (!parsed.success) return undefined;
+		const sha = shortGitRead(parsed.data.path);
+
+		if (!sha || refusedGitReads.has(parsed.data.path)) return undefined;
+		refusedGitReads.add(parsed.data.path);
+
+		return {
+			block: true,
+			reason: `[path-guard] '${sha}' is abbreviated: the git:// tool resolves only the full 40-char SHA. Resolve it first (git rev-parse ${sha}, or the API's .head.sha), or repeat this read if you mean it.`,
+		};
 	};
 
 	/** Answer a find with the literal search at once while this session's judge is missing the budget. */
@@ -1835,6 +1874,25 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 			};
 		}
 
+		const herdr = refusedChains.has(command) ? undefined : herdrHold(command);
+
+		if (herdr) {
+			refusedChains.add(command);
+
+			return { block: true, reason: `[path-guard] ${herdr}` };
+		}
+
+		const apiSha = refusedChains.has(command) ? undefined : shortApiSha(command);
+
+		if (apiSha) {
+			refusedChains.add(command);
+
+			return {
+				block: true,
+				reason: `[path-guard] '${apiSha}' in a commits/ or statuses/ path is abbreviated. The API resolves only the full 40-char SHA and answers 422 No commit found for a prefix. Resolve it first (git rev-parse ${apiSha}, or gh api repos/{owner}/{repo}/pulls/<n> --jq .head.sha), or repeat this command if you mean it.`,
+			};
+		}
+
 		const stashWhy = foreignStash(command, bashCwd);
 
 		if (stashWhy) {
@@ -1880,6 +1938,12 @@ export default function pathGuard(pi: Api, config?: GuardConfig): PathGuard {
 
 			if (event.toolName === "find") {
 				const held = onFindCall(event, ctx.cwd);
+
+				if (held) return held;
+			}
+
+			if (event.toolName === "read") {
+				const held = onGitReadCall(event);
 
 				if (held) return held;
 			}

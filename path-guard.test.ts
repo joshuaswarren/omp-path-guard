@@ -440,6 +440,40 @@ describe("bash: herdr agent list shape", () => {
 	});
 });
 
+describe("bash: herdr agent list --json and pane read piped into jq (pre-call)", () => {
+	test("a --json or -j list is refused once with the real shape; the same command again runs", () => {
+		const { call } = load();
+		const command = "herdr agent list --json | head -c 200";
+		const held = call("bash", { command, cwd: code });
+		const reason = held && "reason" in held ? held.reason : "";
+		expect(reason).toContain(".result.agents[]");
+		expect(reason).toContain("session");
+		expect(reason).toContain("agent_status");
+		expect(call("bash", { command, cwd: code })).toBeUndefined();
+		const short = call("bash", { command: "herdr agent list -j", cwd: code });
+		expect(short && "reason" in short ? short.reason : "").toContain("already prints JSON");
+		expect(call("bash", { command: "herdr agent list", cwd: code })).toBeUndefined();
+	});
+
+		test("`herdr pane read` piped into jq is refused once; the plain read runs", () => {
+			const { call } = load();
+			const command = "herdr pane read w76:p1 --lines 40 | jq -r '.lines[]'";
+			const held = call("bash", { command, cwd: code });
+			const reason = held && "reason" in held ? held.reason : "";
+			expect(reason).toContain("plain text");
+			expect(call("bash", { command, cwd: code })).toBeUndefined();
+			expect(call("bash", { command: "herdr pane read w76:p1 --lines 40", cwd: code })).toBeUndefined();
+		});
+
+		test("a jq pipe behind a filter stage is refused too; jq on another command's output runs", () => {
+			const { call } = load();
+			const chained = "herdr pane read w76:p1 --lines 40 | grep -v '^$' | jq -r '.lines[]'";
+			expect(call("bash", { command: chained, cwd: code })).toMatchObject({ block: true });
+			expect(call("bash", { command: "cat x.json | jq '.result.agents[]'", cwd: code })).toBeUndefined();
+			expect(call("bash", { command: "herdr pane read x > /tmp/o; jq . /tmp/o", cwd: code })).toBeUndefined();
+		});
+	});
+
 describe("bash: pop after a stash that saved nothing", () => {
 	let stashed: string;
 
@@ -642,6 +676,41 @@ describe("bash: abbreviated head_sha on the Actions runs API", () => {
 		expect(call("bash", { command, cwd: code })).toBeUndefined();
 		const full = "gh api 'repos/o/r/actions/runs?head_sha=" + "a".repeat(40) + "'";
 		expect(call("bash", { command: full, cwd: code })).toBeUndefined();
+	});
+});
+
+describe("bash: abbreviated SHA in gh api commit and status paths", () => {
+	test("short SHAs in commits/, statuses/ and check-runs paths are refused once; full SHAs and ref names run", () => {
+		const { call } = load();
+		const checks = "gh api repos/o/r/commits/23968f0332ab/check-runs";
+		const held = call("bash", { command: checks, cwd: code });
+		const reason = held && "reason" in held ? held.reason : "";
+		expect(reason).toContain("23968f0332ab");
+		expect(reason).toContain("git rev-parse");
+		expect(call("bash", { command: checks, cwd: code })).toBeUndefined();
+		const status = "gh api repos/o/r/statuses/23968f -f state=success";
+		expect(call("bash", { command: status, cwd: code })).toMatchObject({ block: true });
+		const full = "gh api repos/o/r/commits/" + "b".repeat(40) + "/check-runs";
+		expect(call("bash", { command: full, cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "gh api repos/o/r/commits/main/check-runs", cwd: code })).toBeUndefined();
+		expect(call("bash", { command: "gh api repos/o/r/contents/docs", cwd: code })).toBeUndefined();
+		expect(
+			call("bash", { command: 'gh api repos/o/r/issues/1/comments -f body="see https://github.com/o/r/commits/23968f0332ab"', cwd: code }),
+		).toBeUndefined();
+	});
+});
+
+describe("read: abbreviated SHA in git:// paths", () => {
+	test("git://commit/<short> and git://show/<short>: are refused once; full SHAs and names run", () => {
+		const { call } = load();
+		const held = call("read", { path: "git://commit/23968f0" });
+		const reason = held && "reason" in held ? held.reason : "";
+		expect(reason).toContain("git rev-parse 23968f0");
+		expect(call("read", { path: "git://commit/23968f0" })).toBeUndefined();
+		const shown = call("read", { path: "git://show/23968f03:path-guard.ts" });
+		expect(shown && "reason" in shown ? shown.reason : "").toContain("abbreviated");
+		expect(call("read", { path: "git://commit/" + "c".repeat(40) + "?stat=1" })).toBeUndefined();
+		expect(call("read", { path: "git://commit/main?stat=1" })).toBeUndefined();
 	});
 });
 
